@@ -647,6 +647,32 @@ def test_experiment_validation(tmp_path):
             experiment_from_mapping(mapping)
 
 
+def test_figure_4_tasks_from_a_standardised_config():
+    """normalise: true (iSCM) builds Figure 4 tasks: the fixed graph, unit
+    observational variances, and the same psi values as the weak prior."""
+    from dataclasses import replace
+
+    weak = _data_config()
+    strong = replace(
+        weak, function_generator="linear_nig", weight_scale=4.0, normalise=True
+    )
+    spec = load_experiment(
+        str(FIGURE_4 / "abci_figure_4_treatment_not_intervenable.yaml")
+    )
+    for task, weak_task in zip(
+        build_tasks(spec, strong, 0, [0, 1]), build_tasks(spec, weak, 0, [0, 1])
+    ):
+        scm = task.environment.scm
+        A = np.linalg.inv(np.eye(5) - scm.B.T)
+        variances = np.diag(A @ np.diag(scm.s2) @ A.T)
+        assert np.allclose(variances, 1.0)
+        assert np.array_equal(scm.B != 0, task.environment.graph.astype(bool))
+        assert task.environment.graph.sum() == 7
+        assert torch.equal(
+            task.query.treatment_values, weak_task.query.treatment_values
+        )
+
+
 def test_pairing_across_settings_strategies_and_restarts():
     cfg = _data_config()
     a = load_experiment(str(FIGURE_4 / "abci_figure_4_all_intervenable.yaml"))

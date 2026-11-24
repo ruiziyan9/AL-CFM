@@ -236,6 +236,59 @@ def test_prior_scm_rejects_fixed_graph_outside_num_variables():
         tasks.prior_scm(CFG, 0, SEED, 5, fixed_graph=_fixed_graph())
 
 
+# Internally standardised (iSCM) variant: normalise true, stronger weights.
+CFG_STANDARDISED = MixedRegimeConfig(
+    function_generator="linear_nig",
+    alpha0=1.5,
+    weight_scale=4.0,
+    num_variables=[5],
+    graph_type=["ER"],
+    graph_degrees={5: [3, 5]},
+    normalise=True,
+    k_max=2,
+    n_ctx_range=(30, 40),
+    n_qry=6,
+    qry_mode="grouped",
+    n_obs_min=10,
+)
+
+
+def _covariance(scm):
+    A = np.linalg.inv(np.eye(len(scm.s2)) - scm.B.T)
+    return A @ np.diag(scm.s2) @ A.T
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_standardised_prior_scm_is_the_generator_task_with_exact_scales(fixed):
+    graph = _fixed_graph() if fixed else None
+    for i in range(3):
+        scm, returned, do_dist, attempts = tasks.standardised_prior_scm(
+            CFG_STANDARDISED, i, SEED, 5, fixed_graph=graph
+        )
+        task, debug = tasks._prior_task(CFG_STANDARDISED, i, SEED, 5, graph)
+        generator = scm_from_debug(debug)  # standardised with n_ref rows
+        assert np.array_equal(returned, task.graph)
+        assert np.array_equal(scm.B != 0, task.graph.astype(bool))
+        if fixed:
+            assert np.array_equal(returned, graph)
+        assert do_dist == task.meta["do_dist"]
+        assert attempts == task.meta["resample_attempts"]
+        # exact standardisation: unit observational variances, no intercept
+        assert np.allclose(np.diag(_covariance(scm)), 1.0)
+        # the generator's estimated standardisation differs only by the
+        # sampling error of its reference rows
+        assert np.allclose(scm.B, generator.B, atol=0.25)
+        assert np.allclose(scm.s2, generator.omega, atol=0.25)
+        assert np.all(np.sign(scm.B) == np.sign(generator.B))
+
+
+def test_standardised_prior_scm_and_prior_scm_split_by_normalise():
+    with pytest.raises(ValueError, match="normalise: true"):
+        tasks.standardised_prior_scm(CFG_FIVE_VARIABLES, 0, SEED, 5)
+    with pytest.raises(ValueError, match="normalise: false"):
+        tasks.prior_scm(CFG_STANDARDISED, 0, SEED, 5)
+
+
 # --------------------------------------------------------------------------- #
 # 1. prior_scm
 # --------------------------------------------------------------------------- #

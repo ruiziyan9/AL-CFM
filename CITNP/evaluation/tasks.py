@@ -395,17 +395,33 @@ def prior_scm(
     (LinearSCM, graph [D, D] int in the task's variable order, do_dist dict,
     number of resample attempts the generator needed).
     """
+    from CITNP.prior_diagnostics.linear_gaussian import scm_from_debug
+
+    require_exact_oracle(cfg)
+    task, debug = _prior_task(cfg, i, base_seed, D, fixed_graph)
+    lg = scm_from_debug(debug)
+    if not np.allclose(lg.c, 0.0):
+        raise ValueError("prior_scm needs zero intercepts (normalise: false)")
+    return (
+        LinearSCM(lg.B, lg.omega),
+        task.graph.astype(int),
+        dict(task.meta["do_dist"]),
+        int(task.meta["resample_attempts"]),
+    )
+
+
+def _prior_task(cfg, i: int, base_seed: int, D: int, fixed_graph):
+    """generate_task(..., return_debug=True) for task `i` of `prior_scm` and
+    `standardised_prior_scm` (same key, graph handling and permutation)."""
     from CITNP.datasets.mixed_regime_generator import (
         SOURCE_ADHOC,
         generate_task,
         make_key,
     )
-    from CITNP.prior_diagnostics.linear_gaussian import scm_from_debug
 
-    require_exact_oracle(cfg)
     if fixed_graph is not None:
         fixed_graph = validate_fixed_graph(fixed_graph, D, cfg)
-    task, debug = generate_task(
+    return generate_task(
         cfg,
         make_key(SOURCE_ADHOC, D, base_seed, i),
         graph=fixed_graph,
@@ -413,11 +429,63 @@ def prior_scm(
         return_debug=True,
         permute=fixed_graph is None,
     )
-    lg = scm_from_debug(debug)
-    if not np.allclose(lg.c, 0.0):
-        raise ValueError("prior_scm needs zero intercepts (normalise: false)")
+
+
+def standardised_prior_scm(
+    cfg, i: int, base_seed: int = 9101, D: int = 3, fixed_graph=None
+):
+    """`prior_scm` for a linear-Gaussian config with normalise: true (an
+    internally standardised SCM, iSCM): the same task (key, graph,
+    permutation, weights, noise variances, do_dist), with each node
+    standardised by its exact population mean (0) and standard deviation
+    instead of the generator's estimates from its hidden reference rows.
+
+    Node j is x_j = (w_j^T x_pa + e_j) / sd_j with e_j ~ N(0, s2_j), the
+    parents already standardised and sd_j the population sd of
+    w_j^T x_pa + e_j, so every node has mean 0 and variance 1 in the
+    observational regime. As a linear SCM: B[pa, j] = w_j / sd_j,
+    s2 = s2_j / sd_j^2, no intercept. The generator's own standardisation
+    differs only by its sampling error (n_ref rows).
+
+    Args and returns as `prior_scm`; cfg must be a linear-Gaussian family
+    with normalise: true.
+    """
+    from CITNP.datasets.functions_generator import LINEAR_NIG_MECHANISMS
+    from CITNP.datasets.mixed_regime_generator import topological_order
+
+    if not is_linear_gaussian(cfg.function_generator) or not cfg.normalise:
+        raise ValueError(
+            "standardised_prior_scm needs a linear-Gaussian family with "
+            "normalise: true (use prior_scm for normalise: false)"
+        )
+    task, debug = _prior_task(cfg, i, base_seed, D, fixed_graph)
+    mechanisms = debug["mechanisms"]
+    n = len(mechanisms)
+    graph = np.zeros((n, n), dtype=int)
+    for j, rec in mechanisms.items():
+        graph[rec["parents"], j] = 1
+    B, s2 = np.zeros((n, n)), np.zeros(n)
+    for j in topological_order(graph):
+        rec = mechanisms[j]
+        f, parents = rec["mechanism"], rec["parents"]
+        if not isinstance(f, LINEAR_NIG_MECHANISMS):
+            raise NotImplementedError(
+                f"needs a linear-Gaussian NIG family, got {type(f).__name__}"
+            )
+        noise = float(np.ravel(f.var1 if parents else f.var2)[0])
+        signal = 0.0
+        if parents:
+            w = np.asarray(f.weight, dtype=np.float64).ravel()
+            A = np.linalg.inv(np.eye(n) - B.T)
+            cov = A @ np.diag(s2) @ A.T  # standardised nodes so far
+            signal = float(w @ cov[np.ix_(parents, parents)] @ w)
+        sd = np.sqrt(signal + noise)
+        if parents:
+            B[parents, j] = w / sd
+        s2[j] = noise / sd**2
+    p = np.asarray(debug["perm"])  # new index k holds old variable p[k]
     return (
-        LinearSCM(lg.B, lg.omega),
+        LinearSCM(B[p][:, p], s2[p]),
         task.graph.astype(int),
         dict(task.meta["do_dist"]),
         int(task.meta["resample_attempts"]),

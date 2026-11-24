@@ -74,11 +74,20 @@ class LinearSCMEnvironment:
         num_variables: int,
         fixed_graph: np.ndarray | None = None,
     ) -> "LinearSCMEnvironment":
-        """Task `task_index` of the training prior (`tasks.prior_scm`, the
-        sampler of `kshot-prior`; with `fixed_graph`, that DAG)."""
-        from CITNP.evaluation.tasks import prior_scm
+        """Task `task_index` of the data config's prior (`tasks.prior_scm`,
+        the sampler of `kshot-prior`; with `fixed_graph`, that DAG). With
+        normalise: true the SCM is internally standardised
+        (`tasks.standardised_prior_scm`, iSCM): every node has mean 0 and
+        variance 1 in the observational regime, and do-values are on that
+        scale."""
+        from CITNP.evaluation.tasks import prior_scm, standardised_prior_scm
 
-        scm, graph, do_dist, _ = prior_scm(
+        sampler = (
+            standardised_prior_scm
+            if getattr(data_config, "normalise", False)
+            else prior_scm
+        )
+        scm, graph, do_dist, _ = sampler(
             data_config,
             task_index,
             base_seed,
