@@ -21,7 +21,7 @@ fantasy distribution:
 
 All three agree when the model is coherent (p_bar = p0); a PFN does not
 guarantee that. `config.information_gain_objective` (default
-"entropy_reduction") is the one the value search and the outer level
+"kl_divergence") is the one the value search and the outer level
 maximise; all three are computed in every call and recorded.
 
 This is the estimator; the value search (BO or a grid) is the optimiser that

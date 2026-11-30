@@ -85,10 +85,9 @@ class ActiveLearningConfig:
     information_gain_objective : str
         The objective maximised, one of INFORMATION_GAIN_OBJECTIVES, with p0
         the query on D, p_s the query after fantasy s and p_bar their average:
-        "entropy_reduction" (default) H(p0) - E_s H(p_s), which may be
-        negative for a model that is not coherent; "kl_divergence"
-        E_s KL(p_s || p0), the objective before entropy_reduction became the
-        default; "mixture_entropy_reduction" H(p_bar) - E_s H(p_s).
+        "kl_divergence" (default) E_s KL(p_s || p0); "entropy_reduction"
+        H(p0) - E_s H(p_s), which may be negative for a model that is not
+        coherent; "mixture_entropy_reduction" H(p_bar) - E_s H(p_s).
 
     kl_estimator : str
         "quadrature" (default) or "monte_carlo", for the "kl_divergence"
@@ -157,7 +156,7 @@ class ActiveLearningConfig:
     fantasy_noise: str = "independent"
     num_fantasies: int = 64
     final_num_fantasies: int = 256
-    information_gain_objective: str = "entropy_reduction"
+    information_gain_objective: str = "kl_divergence"
     kl_estimator: str = "quadrature"
     quadrature_points: int = 1024
     kl_monte_carlo_samples: int = 1024

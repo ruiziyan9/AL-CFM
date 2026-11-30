@@ -127,14 +127,14 @@ def test_standard_error_matches_the_spread_of_repeated_estimates():
 
 
 # Entropy objective test 5
-def test_default_objective_is_entropy_reduction_and_names_are_validated():
+def test_default_objective_is_kl_divergence_and_names_are_validated():
     from causal_active_learning.config import (
         INFORMATION_GAIN_OBJECTIVES,
         ActiveLearningConfig,
     )
 
     assert ActiveLearningConfig(1).information_gain_objective == (
-        "entropy_reduction"
+        "kl_divergence"
     )
     for name in INFORMATION_GAIN_OBJECTIVES:
         assert ActiveLearningConfig(1, information_gain_objective=name)

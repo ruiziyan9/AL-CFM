@@ -261,8 +261,8 @@ def test_negative_values_run_the_full_step_and_choose_the_largest(search):
         value_domain_fixed_range=(-2.0, 2.0),
         bayesian_optimisation_iterations=4,
         grid_num_values=21,
+        information_gain_objective="entropy_reduction",  # may be negative
     )
-    assert config.information_gain_objective == "entropy_reduction"
     chosen, scores = _select(_negative_stub(), config, context=empty_context())
     values = [s.expected_information_gain for s in scores]
     assert all(math.isfinite(v) and v < 0 for v in values)

@@ -598,11 +598,11 @@ def test_figure_4_configs(path):
     ]
     expected = None if path.stem.endswith("all_intervenable") else (0, 1, 3, 4)
     assert config.intervenable_nodes == expected
-    # explicit, not the default: the first Figure 4 runs used kl_divergence
+    # explicit, not only the default, as in the first Figure 4 runs
     assert spec.active_learning["information_gain_objective"] == (
-        "entropy_reduction"
+        "kl_divergence"
     )
-    assert config.information_gain_objective == "entropy_reduction"
+    assert config.information_gain_objective == "kl_divergence"
     tasks = build_tasks(spec, _data_config(), 0, [0])
     assert tasks[0].environment.graph.sum() == 7
     assert len(tasks[0].query.treatment_values) == 16

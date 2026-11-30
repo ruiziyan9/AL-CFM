@@ -64,8 +64,8 @@ FLOAT_SETTINGS = (
 CHOICE_SETTINGS = {
     "fantasy_noise": ("independent", "shared"),
     "information_gain_objective": (
-        "entropy_reduction",
         "kl_divergence",
+        "entropy_reduction",
         "mixture_entropy_reduction",
     ),
     "kl_estimator": ("quadrature", "monte_carlo"),

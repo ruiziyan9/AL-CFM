@@ -75,7 +75,7 @@ context. Each later step, with D_t the real context:
    truth, the support check and the size of the newest regime.
 
 "EIG" below means the objective selected by `information_gain_objective`
-(default `entropy_reduction`; see "Information gain objectives").
+(default `kl_divergence`; see "Information gain objectives").
 
 **The query and intervenable nodes.** `InterventionalQuery(treatment,
 outcome, treatment_values)` names T, Y and the ψ values.
@@ -125,8 +125,8 @@ objectives (`information_gain_objective`), each averaged over the ψ values:
 
 | name | formula | relation to I = H(p̄) − E_x H(p_x) | sign |
 |---|---|---|---|
-| `entropy_reduction` (default) | H(p0) − E_x H(p_x) | I + [H(p0) − H(p̄)] | may be negative |
-| `kl_divergence` (before the change, the only one) | E_x KL(p_x ‖ p0) | I + KL(p̄ ‖ p0) | ≥ 0 |
+| `kl_divergence` (default) | E_x KL(p_x ‖ p0) | I + KL(p̄ ‖ p0) | ≥ 0 |
+| `entropy_reduction` | H(p0) − E_x H(p_x) | I + [H(p0) − H(p̄)] | may be negative |
 | `mixture_entropy_reduction` | H(p̄) − E_x H(p_x) = E_x KL(p_x ‖ p̄) | I exactly | ≥ 0 |
 
 I is the mutual information I(Y; x | D) between the query outcome and the
@@ -379,10 +379,9 @@ U_CML. `exhaustive_true_gain` is not in ABCI's figure and roughly doubles the
 cost; it is left out of the configs. `--strategies` cannot be combined with
 `--experiment`, so add it through a copy of a config with
 `strategies: [exhaustive_true_gain]`.
-Both configs set `information_gain_objective: entropy_reduction` explicitly:
-the first Figure 4 runs, made before the entropy objectives existed, used
-`kl_divergence`; pass `--information_gain_objective kl_divergence` to
-reproduce them.
+Both configs set `information_gain_objective: kl_divergence` explicitly, as
+the first Figure 4 runs used; pass `--information_gain_objective
+entropy_reduction` for the entropy version.
 
 | | ABCI | ours | reason |
 |---|---|---|---|
