@@ -596,6 +596,20 @@ def require_exact_oracle(cfg) -> None:
         )
 
 
+def oracle_prior(cfg) -> LinearGaussianPrior:
+    """Parameter prior of the exact oracle (`LinGaussOracle`) for data config
+    `cfg`. Raises for a config with `scm_filter`: the oracle's closed-form
+    posterior assumes the unfiltered conjugate prior, so it would no longer be
+    Bayes-optimal for the filtered training prior."""
+    if getattr(cfg, "scm_filter", None) is not None:
+        raise ValueError(
+            "the exact oracle assumes the unfiltered prior; this data config "
+            "has scm_filter, which the oracle does not model (skip the oracle: "
+            "SKIP_ORACLE_BANK=1, --no_oracle / with_oracle=False)"
+        )
+    return LinearGaussianPrior.from_config(cfg)
+
+
 def build_bank(
     cfg, per_bucket=150, D=3, base_seed=4242, n_mc=2000, max_tasks=100_000
 ) -> list[dict]:
@@ -608,7 +622,7 @@ def build_bank(
     )
 
     require_exact_oracle(cfg)
-    lg_prior = LinearGaussianPrior.from_config(cfg)
+    lg_prior = oracle_prior(cfg)
     prior = empirical_graph_prior(cfg, num_nodes=D)
     counts = {b: 0 for b in BUCKETS}
     items = []

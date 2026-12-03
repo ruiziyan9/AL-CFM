@@ -1,0 +1,27 @@
+# oracle_d5_iw_a15_sc.yaml with the MEC-invariant SCM filter
+# (CITNP/datasets/scm_filter.py). The graph prior, contexts and queries are
+# unchanged; for each task the generator redraws the weights and noise
+# variances (same IW prior, alpha0 1.5) until the SCM passes:
+#   - every skeleton edge: |partial corr given all others| >= 0.2 and
+#     |marginal corr| >= 0.2 (no edge invisible in observational data);
+#   - every node: VIF <= 20, i.e. R^2 given all others <= 0.95 (no
+#     near-deterministic node);
+#   - every node: raw variance <= 10.
+# Every rule reads only the observational covariance and the skeleton, so
+# under the score-equivalent IW prior the filter adds no information about
+# edge orientation beyond the Markov equivalence class.
+#
+# Effect (al_diagnostics, 3000 SCMs, exact covariance): median node SNR
+# 0.48 -> 1.25; nodes with R^2 < 0.1: 23% -> 4%; edges with standardised
+# strength < 0.2: 25% -> 4%. About 330 parameter draws per accepted SCM
+# (complete graphs need the most), ~1 ms per task on one core.
+#
+# The exact oracle does not model the filter: train with SKIP_ORACLE_BANK=1
+# (it does not support D = 5 anyway).
+extends: oracle_d5_iw_a15_sc.yaml
+scm_filter:
+  min_abs_corr: 0.2
+  max_vif: 20
+  max_var: 10
+  max_draws: 20000
+  batch_size: 256

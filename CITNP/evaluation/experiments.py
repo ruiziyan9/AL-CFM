@@ -16,7 +16,6 @@ import numpy as np
 import pandas as pd
 import torch
 
-from CITNP.datasets.linear_gaussian_prior import LinearGaussianPrior
 from CITNP.evaluation.metrics import (
     correlation_error,
     implied_slope,
@@ -67,6 +66,7 @@ from CITNP.evaluation.tasks import (
     make_pools,
     node_pools,
     observational_pool,
+    oracle_prior,
     pair_design_pools,
     prior_design_names,
     prior_scm,
@@ -153,7 +153,7 @@ def _fit_oracle(x, m, data_cfg, graph_prior, D):
     return LinGaussOracle(
         D,
         log_graph_prior=graph_prior,
-        prior=LinearGaussianPrior.from_config(data_cfg),
+        prior=oracle_prior(data_cfg),
     ).fit(x, m)
 
 
@@ -1468,7 +1468,7 @@ def run_scm_suite(
                 orc = LinGaussOracle(
                     num_nodes,
                     log_graph_prior=prior,
-                    prior=LinearGaussianPrior.from_config(data_cfg),
+                    prior=oracle_prior(data_cfg),
                 ).fit(x, m)
                 r["truth"].append(-scm.do_logpdf(T, Y, t, y).mean())
                 r["oracle"].append(

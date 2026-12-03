@@ -77,6 +77,7 @@ from CITNP.datasets.mixed_regime_generator import (
     MixedRegimeConfig,
     MixedRegimeTaskDataset,
     assert_disjoint_splits,
+    with_config_defaults,
 )
 
 from CITNP.models.mixed_context_model import (
@@ -436,7 +437,7 @@ def check_presimulated_data(
             continue  # evaluation split not generated: falls back to streaming
         with open(stored_path) as f:
             stored = json.load(f)
-        if stored["config"] != expected_prior:
+        if with_config_defaults(stored["config"]) != expected_prior:
             raise ValueError(
                 f"{directory} was generated from a different prior than "
                 f"--data_config {args.data_config}"

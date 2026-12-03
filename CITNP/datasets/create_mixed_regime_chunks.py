@@ -100,6 +100,7 @@ from CITNP.datasets.mixed_regime_generator import (
     generate_task_with_shape,
     make_key,
     num_chunks,
+    with_config_defaults,
 )
 from CITNP.utils.config_files import config_fingerprint, load_config_mapping
 
@@ -231,6 +232,11 @@ def _check_matches_existing(path: Path, info: dict) -> None:
         existing = json.load(f)
     # Compare as JSON, so tuples and lists agree.
     new = json.loads(json.dumps(info))
+    if "config" in existing:
+        existing = {
+            **existing,
+            "config": with_config_defaults(existing["config"]),
+        }
     different = [
         k
         for k in GENERATION_SETTINGS

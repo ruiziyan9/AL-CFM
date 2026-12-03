@@ -74,6 +74,7 @@ design; the model sees the same information through `ctx_int`.
 | `qry_mode` | `"per_row"` | `"per_row"`: each query row has its own target (seen, unseen or empty). `"grouped"`: G question groups per task (see [Grouped query mode](#grouped-query-mode)) |
 | `qry_groups` | [1, 2, 3] | allowed G in grouped mode; each must divide `n_qry` and be ≤ min(`num_variables`) |
 | `max_abs_value` | 1e4 | resample a task if any generated value (reference, context or query) exceeds this in absolute value; keeps the float32 cast from overflowing |
+| `scm_filter` | None | MEC-invariant rejection filter on the SCM parameters (`linear_iw` / `linear_nig`, `normalise: false` only); see [SCM filter](#scm-filter). None draws the parameters once, as before |
 
 `qry_type_probs` puts only 10% of query rows on observational queries, because
 interventional prediction is the main target of the model.
@@ -116,6 +117,47 @@ The per-node prior is one frozen dataclass, `CITNP.datasets.linear_gaussian_prio
 | `linearnonidentifiable` | `LinearNIGLegacy` | deprecated alias of `linear_nig_legacy`; emits a `DeprecationWarning` once per process |
 
 Only the legacy keys patch `eta` / `weight_mean` onto the mechanisms after construction (so the goldens hold); the new keys receive the prior at construction.
+
+## SCM filter
+
+`scm_filter` (module `CITNP.datasets.scm_filter`) removes SCMs with invisible
+edges or near-deterministic nodes from a linear-Gaussian prior. The generator
+keeps the graph it drew and redraws the weights and noise variances from the
+same per-node prior, in vectorised batches, until the SCM passes every rule;
+only the accepted parameters are fixed on the mechanisms and simulated, so
+rejected draws cost a 5×5 matrix inversion each, not a task.
+
+| key | default | rule |
+|---|---|---|
+| `min_abs_corr` | 0.2 | every skeleton edge: \|partial corr given all others\| ≥ it and \|marginal corr\| ≥ it (0 = off) |
+| `max_vif` | 20 | every node: VIF = (R⁻¹)ⱼⱼ ≤ it, i.e. R² given all others ≤ 1 − 1/it (null = off) |
+| `max_var` | 10 | every node: raw observational variance ≤ it (null = off) |
+| `max_draws` | 20000 | draws per task before giving up; the last draw is then kept and the task marked capped |
+| `batch_size` | 256 | draws tested per batch |
+
+- **No orientation leak under IW.** Every rule reads only the observational
+  covariance and the skeleton. Under the score-equivalent `linear_iw` prior
+  these have the same distribution for every DAG of a Markov equivalence
+  class, so P(accept | G) and the accepted SCMs' covariance are equal within
+  the class: observational data still cannot orient edges beyond it. For
+  `linear_nig` priors that are not IW-compatible the prior itself already
+  breaks this.
+- **Graph prior unchanged**: the graph is never redrawn.
+- **Bounds.** R² of a non-root on its parents is at least `min_abs_corr`²
+  (0.04 by default) and at most 1 − 1/`max_vif`.
+- **`meta["scm_filter"]`** records `draws` (including the accepted one) and
+  `capped`. `scm_filter.FILTER_COUNTS` totals them per process.
+- **The exact oracle does not model the filter**: `evaluation.tasks.oracle_prior`
+  refuses a filtered config (train with `SKIP_ORACLE_BANK=1`). Evaluation
+  tasks from `prior_scm` (k-shot, Figure 4) do apply the filter, including on
+  a fixed graph.
+- **Cost.** For `oracle_d5_iw_a15_sc_filter.yaml` about 290 draws per task
+  (complete graphs need the most), and generation goes from about 1.4 to
+  2.8 ms per task on one core.
+- `normalise: true` is refused: reference standardisation changes the SCM
+  the rows come from, so the filter would test a different SCM.
+
+Example: [`oracle_d5_iw_a15_sc_filter.yaml`](../experiments/configs/oracle_d5_iw_a15_sc_filter.yaml).
 
 ## Graph-independence rule
 

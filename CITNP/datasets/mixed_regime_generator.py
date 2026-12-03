@@ -69,6 +69,7 @@ from CITNP.datasets.functions_generator import (
     UniformLinearFunctionGenerator,
 )
 from CITNP.datasets.motifs import MOTIF_CLASSES, motif_dags, validate_motif_probs
+from CITNP.datasets.scm_filter import SCMFilter, draw_filtered
 from CITNP.datasets.linear_gaussian_prior import (
     LinearGaussianPrior,
     is_legacy_key,
@@ -172,6 +173,18 @@ def _seed_all(key: tuple[int, ...]) -> None:
     np.random.seed(words[:4])  # 128-bit legacy seed
     torch.manual_seed((int(words[4]) << 32) | int(words[5]))  # 64-bit
     random.seed(int.from_bytes(words.tobytes(), "little"))
+
+
+# Config fields added after pre-simulated datasets were first written, with
+# the value that reproduces the earlier behaviour. A stored config.json without
+# one of these keys is read as having that value.
+CONFIG_FIELD_DEFAULTS: dict[str, Any] = {"scm_filter": None}
+
+
+def with_config_defaults(stored_config: dict) -> dict:
+    """A config dict from a stored config.json, with fields added since it
+    was written filled in with their earlier-behaviour values."""
+    return {**CONFIG_FIELD_DEFAULTS, **stored_config}
 
 
 def assert_disjoint_splits(*chunk_dirs: str) -> None:
@@ -315,6 +328,10 @@ class MixedRegimeConfig:
     # P(K = 0), i.e. observation-only contexts. None keeps the truncated
     # geometric over {0..k_cap}; otherwise K >= 1 follows its shape.
     p_k0: float | None = None
+    # MEC-invariant rejection filter on the SCM parameters (linear_iw /
+    # linear_nig, normalise: false); keys of `scm_filter.SCMFilter`. None (the
+    # default) draws the parameters once, exactly as before.
+    scm_filter: dict[str, Any] | None = None
 
     def __post_init__(self):
         """Validate the config and normalise types after JSON/YAML loading."""
@@ -391,6 +408,18 @@ class MixedRegimeConfig:
         if is_linear_gaussian(self.function_generator):
             # Raises for an invalid combination (e.g. linear_iw with weight_scale != 1).
             LinearGaussianPrior.from_config(self)
+        if self.scm_filter is not None:
+            if self.function_generator not in ("linear_iw", "linear_nig"):
+                raise ValueError(
+                    "scm_filter is only supported for linear_iw and linear_nig"
+                )
+            if self.normalise:
+                raise ValueError(
+                    "scm_filter needs normalise: false (the filter tests the "
+                    "raw-scale SCM, which reference standardisation changes)"
+                )
+            # Canonical form, so equal settings compare and hash equal.
+            self.scm_filter = SCMFilter.from_mapping(self.scm_filter).to_mapping()
         if self.p_k0 is not None:
             self.p_k0 = float(self.p_k0)
             if not 0.0 <= self.p_k0 < 1.0:
@@ -1209,6 +1238,20 @@ def _generate_once(
         # weight_mean != 0, so default configs keep the same random numbers.
         for f in fdict.values():
             f.weight_mean = cfg.weight_mean
+    if cfg.scm_filter is not None:
+        # Redraw (B, s2) for this graph until the SCM passes the MEC-invariant
+        # filter, then fix them on the mechanisms; rows are simulated only for
+        # the accepted draw. Off by default, so other configs keep their
+        # random stream.
+        drawn = draw_filtered(
+            graph, prior, SCMFilter.from_mapping(cfg.scm_filter)
+        )
+        for j, f in fdict.items():
+            pa = np.flatnonzero(graph[:, j])  # ascending, as X[:, pa] below
+            f.set_parameters(
+                drawn["s2"][j], drawn["B"][pa, j], drawn["sign"][pa, j]
+            )
+        meta["scm_filter"] = {"draws": drawn["draws"], "capped": drawn["capped"]}
 
     # Row layout: [ref | ctx regime 0 | ... | ctx regime R-1 | qry]
     n_ref = cfg.n_ref
