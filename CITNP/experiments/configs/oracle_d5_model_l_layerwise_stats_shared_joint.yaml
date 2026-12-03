@@ -1,0 +1,11 @@
+# Joint prediction head on the layer-wise model with the shared flag network,
+# size l: oracle_d5_model_m_layerwise_stats_shared_joint.yaml with a wider
+# and deeper encoder (d_model 128 -> 256, 6 -> 8 encoder layers, feed-forward
+# 256 -> 512), the sizes of the earlier D = 3 "l" config. Heads (8), mixture
+# components (8) and joint_covariance_rank (8) are unchanged. Model configs do
+# not depend on D.
+extends: oracle_d5_model_m_layerwise_stats_shared_joint.yaml
+d_model: 256
+num_layers_encoder: 8
+dim_feedforward: 512
+joint_covariance_rank: 5
