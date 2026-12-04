@@ -1,3 +1,4 @@
+import uuid
 from dataclasses import asdict
 
 import torch as th
@@ -106,15 +107,17 @@ class WandbLoggingCallback(Callback):
         self._wandb_initialized = False
 
     def _initialize_wandb(self, trainer):
-    	if self.log_config.use_wandb and not self._wandb_initialized:
-
+        if self.log_config.use_wandb and not self._wandb_initialized:
             # Persist the W&B run ID alongside model checkpoints.
             run_id_file = self.log_config.save_dir / "wandb_run_id.txt"
 
             if run_id_file.exists():
                 run_id = run_id_file.read_text().strip()
             else:
-                run_id = wandb.util.generate_id()
+                # Any short lowercase alphanumeric string is a valid W&B run
+                # ID; wandb.util.generate_id no longer exists in newer wandb
+                # releases (0.30), so do not depend on it.
+                run_id = uuid.uuid4().hex[:12]
                 run_id_file.write_text(run_id)
 
             wandb.init(
