@@ -27,7 +27,19 @@ module load "$MODULE"
 eval "$(conda shell.bash hook)"
 conda activate "$CONDA_ENV"
 export PYTHONPATH="$REPO:${PYTHONPATH:-}"
-export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 WANDB_MODE=disabled PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1
+
+# Weights & Biases configuration
+export WANDB_MODE="${WANDB_MODE:-online}"
+export WANDB_PROJECT="${WANDB_PROJECT:-al-cfm}"
+export WANDB_ENTITY="${WANDB_ENTITY:-ruizi-yan-university-of-oxford}"
+
+# Keep W&B files outside the repository
+export WANDB_DIR="${WANDB_DIR:-$OUT/wandb}"
+export WANDB_CACHE_DIR="${WANDB_CACHE_DIR:-$OUT/wandb_cache}"
+
+mkdir -p "$WANDB_DIR" "$WANDB_CACHE_DIR"
+
 export TMPDIR=/tmp/${USER}_${SLURM_JOB_ID:-$$}
 mkdir -p "$TMPDIR"
 ulimit -n "$(ulimit -Hn)" || true

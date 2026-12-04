@@ -106,11 +106,23 @@ class WandbLoggingCallback(Callback):
         self._wandb_initialized = False
 
     def _initialize_wandb(self, trainer):
-        if self.log_config.use_wandb and not self._wandb_initialized:
+    	if self.log_config.use_wandb and not self._wandb_initialized:
+
+            # Persist the W&B run ID alongside model checkpoints.
+            run_id_file = self.log_config.save_dir / "wandb_run_id.txt"
+
+            if run_id_file.exists():
+                run_id = run_id_file.read_text().strip()
+            else:
+                run_id = wandb.util.generate_id()
+                run_id_file.write_text(run_id)
+
             wandb.init(
                 entity=self.entity_name,
                 project=self.project_name,
                 name=self.run_name,
+                id=run_id,
+                resume="allow",
                 config={
                     **asdict(self.data_config),
                     **asdict(self.model_config),
@@ -119,11 +131,13 @@ class WandbLoggingCallback(Callback):
                     **asdict(self.log_config),
                 },
             )
+
             wandb.watch(
                 trainer.model,
                 log="gradients",
                 log_freq=self.log_config.log_step * 10,
             )
+
             self._wandb_initialized = True
 
     def on_train_begin(self, trainer):
