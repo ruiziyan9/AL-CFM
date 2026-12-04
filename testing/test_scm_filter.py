@@ -181,6 +181,16 @@ def test_filter_config_file_loads():
     assert cfg.num_variables == [5] and cfg.qry_groups == [1, 2, 3]
 
 
+def test_alpha0_075_filter_config_loads():
+    """Same as the alpha0 1.5 filter config except alpha0."""
+    a15 = load_config(FILTER_CFG)
+    a075 = load_config(
+        "CITNP/experiments/configs/oracle_d5_iw_a075_sc_filter.yaml"
+    )
+    assert a075.alpha0 == 0.75
+    assert dataclasses.replace(a075, alpha0=1.5) == a15
+
+
 def test_stored_config_without_the_field_still_matches():
     """config.json files written before scm_filter existed have no such key;
     they must compare equal to an unfiltered config."""

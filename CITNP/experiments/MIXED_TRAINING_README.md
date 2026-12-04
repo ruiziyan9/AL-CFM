@@ -616,8 +616,9 @@ smoke run, and `oracle_d5_model_m_layerwise_stats_shared_joint.yaml` for the
 D = 5 run on `oracle_d5_iw_a15.yaml` (train with `SKIP_ORACLE_BANK=1`).
 `oracle_d5_iw_a15_sc_filter.yaml` is `oracle_d5_iw_a15_sc.yaml` with the
 MEC-invariant SCM filter, which removes invisible edges and near-deterministic
-nodes ([SCM filter](../datasets/MIXED_REGIME_README.md#scm-filter)); it also
-needs `SKIP_ORACLE_BANK=1`.
+nodes ([SCM filter](../datasets/MIXED_REGIME_README.md#scm-filter)), and
+`oracle_d5_iw_a075_sc_filter.yaml` is the same with alpha0 0.75. Both need
+`SKIP_ORACLE_BANK=1`.
 
 Active learning with a joint checkpoint (choosing the next intervention for
 one query, ABCI-style) lives in the separate top-level package

@@ -157,7 +157,9 @@ rejected draws cost a 5×5 matrix inversion each, not a task.
 - `normalise: true` is refused: reference standardisation changes the SCM
   the rows come from, so the filter would test a different SCM.
 
-Example: [`oracle_d5_iw_a15_sc_filter.yaml`](../experiments/configs/oracle_d5_iw_a15_sc_filter.yaml).
+Examples: [`oracle_d5_iw_a15_sc_filter.yaml`](../experiments/configs/oracle_d5_iw_a15_sc_filter.yaml)
+and, with alpha0 0.75 (about 170 draws and 2.1 ms per task),
+[`oracle_d5_iw_a075_sc_filter.yaml`](../experiments/configs/oracle_d5_iw_a075_sc_filter.yaml).
 
 ## Graph-independence rule
 
