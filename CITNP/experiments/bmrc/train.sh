@@ -78,6 +78,7 @@ DATA_CFG=${DATA_CFG:?set DATA_CFG, e.g. CITNP/experiments/configs/oracle_d3_iw_a
 MODEL_CFG=${MODEL_CFG:?set MODEL_CFG, e.g. CITNP/experiments/configs/oracle_d3_model_m_layerwise_stats_shared.yaml}
 EPOCHS=${EPOCHS:-500}
 SEED=${SEED:-0}
+WANDB_ENABLED=${WANDB_ENABLED:-1}
 EXTRA_ARGS=${EXTRA_ARGS:-}
 SAME_NUMREGIMES_PER_BATCH=${SAME_NUMREGIMES_PER_BATCH:-0}
 BANK_ARGS=${BANK_ARGS:-}
@@ -210,6 +211,10 @@ BANK_CMD=(python -m CITNP.evaluation.oracle_bank
   --data_config "$DATA_CFG" --out "$BANK.tmp.PID" ${BANK_EXTRA[@]+"${BANK_EXTRA[@]}"})
 ORACLE_ARGS=(--oracle_bank "$BANK" --oracle_every 2500)
 if [ "$SKIP_ORACLE_BANK" = 1 ]; then ORACLE_ARGS=(); fi
+WANDB_ARGS=()
+if [ "$WANDB_ENABLED" = 0 ]; then
+  WANDB_ARGS+=(--no_wandb)
+fi
 TRAIN_CMD=(python -u -m CITNP.experiments.mixed_train
   --data_config "$DATA_CFG"
   --model_config "$MODEL_CFG"
@@ -218,7 +223,8 @@ TRAIN_CMD=(python -u -m CITNP.experiments.mixed_train
   --batch_size 256 --iterations_per_epoch 200 --epochs "$EPOCHS"
   --learning_rate 5e-4 --lr_warmup_ratio 0.02 --lr_schedule cosine
   --save_checkpoint_every_n_steps 2500 --val_iterations 50 --test_iterations 50
-  --num_workers 4 --log_step 500 --seed "$SEED" --no_wandb
+  --num_workers 4 --log_step 500 --seed "$SEED"
+  ${WANDB_ARGS[@]+"${WANDB_ARGS[@]}"}
   ${ORACLE_ARGS[@]+"${ORACLE_ARGS[@]}"}
   --run_name "$RUN" --results_path "$OUT"
   ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"})

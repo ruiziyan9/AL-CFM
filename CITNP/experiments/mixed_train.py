@@ -57,6 +57,7 @@ import json
 import math
 import sys
 from pathlib import Path
+import os
 
 import torch
 import yaml  # type: ignore[import-untyped]
@@ -745,15 +746,19 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
 
     callbacks = [
         WandbLoggingCallback(
-            entity_name=args.entity_name,
-            project_name="meta_causal_inference",
-            run_name=args.run_name,
-            log_config=loggingconfig,
-            optim_config=optimizerconfig,
-            data_config=dataconfig,
-            model_config=model_config,
-            train_config=trainingconfig,
-        ),
+        entity_name=os.environ.get(
+            "WANDB_ENTITY", args.entity_name
+    	),
+    	project_name=os.environ.get(
+            "WANDB_PROJECT", "meta_causal_inference"
+    	),
+    	run_name=args.run_name,
+    	log_config=loggingconfig,
+    	optim_config=optimizerconfig,
+    	data_config=dataconfig,
+    	model_config=model_config,
+    	train_config=trainingconfig,
+    ),
         ProgressBarCallback(),
         CheckpointCallback(log_config=loggingconfig),
         (
