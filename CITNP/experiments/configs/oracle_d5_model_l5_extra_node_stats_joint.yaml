@@ -1,0 +1,33 @@
+# Joint prediction head on the extra-node intervention encoding, size l5.
+# Self-contained (no `extends`): every model key is spelled out so the file
+# reads on its own. It matches the layer-wise run
+# oracle_d5_iw_a075_sc_filter__joint_layerwise_shared_l5__gh200_s0 in every
+# model key except the intervention encoding, for a head-to-head comparison:
+# that run used the layer-wise encoding with the shared flag network
+# (LayerwiseMixedContextMoGModel, share_intervention_encoder: true); this one
+# adds one INT_META node column per row (Ke et al. 2022, CSIvA-style).
+# share_intervention_encoder applies to the layer-wise encoding only and is
+# left out (an explicit true with another encoding is an error).
+
+# encoder size (l5)
+d_model: 256
+nhead: 8
+num_layers_encoder: 10
+dim_feedforward: 512
+emb_depth: 2
+sample_attn_mode: MHCA
+linear_attention: false
+
+# method
+intervention_encoding: extra_node
+scale_conditioning: stats
+prediction_head: joint
+
+# joint head
+num_mixture_components: 8
+joint_covariance_rank: 5
+joint_minimum_variance: 1.0e-4
+joint_head_node_attention_layers: 0
+
+# loss: sum over each question group's query rows (as in all runs so far)
+mean_loss_across_samples: false
