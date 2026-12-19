@@ -1,0 +1,21 @@
+# oracle_d5_iw_a075_sc_filter.yaml with 40% held-out-treatment tasks: the
+# context has an observational regime and 2-4 interventional regimes of 10-75
+# rows each, none on the first question group's treatment (the situation of
+# active learning when the treatment cannot be intervened on). The other 60%
+# of tasks are drawn exactly as in the parent config.
+#
+# Why: on the Figure 4 panel (b) tasks the oracle_d5_iw_a075_sc_filter l5
+# checkpoint does not combine rows from several non-treatment regimes into
+# p(Y | do(T)): with 74 rows each of do(X1), do(X2), do(X4), do(X5) its query
+# KL stays near 0.1 while the exact posterior under the training prior reaches
+# about 0.01 (al_diagnostics C2, 2026-12-18). In the parent prior such
+# contexts (unseen T, 3-4 other regimes) are about 4-8% of question groups.
+# The 10-75 rows per regime cover the C2 grid and what 50 active-learning
+# steps of 3 rows build (median about 30 rows per regime at step 50).
+#
+# Meant for fine-tuning the existing checkpoint (--fine_tune_from). The exact
+# oracle does not model the filter: train with SKIP_ORACLE_BANK=1.
+extends: oracle_d5_iw_a075_sc_filter.yaml
+heldout_treatment_prob: 0.4
+heldout_other_regimes: [2, 4]
+heldout_rows_per_regime: [10, 75]

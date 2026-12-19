@@ -96,6 +96,7 @@ from CITNP.datasets.mixed_regime_generator import (
     SPLIT_IDS,
     BatchShape,
     MixedRegimeConfig,
+    config_mapping,
     draw_batch_shape,
     generate_task_with_shape,
     make_key,
@@ -198,7 +199,7 @@ def write_config(
             else config_fingerprint(prior_config_file)
         ),
         "generation_procedure": GENERATION_PROCEDURE,
-        "config": dataclasses.asdict(cfg),
+        "config": config_mapping(cfg),
         "num_tasks": num_tasks,
         "chunk_size": chunk_size,
         "base_seed": base_seed,
@@ -237,6 +238,9 @@ def _check_matches_existing(path: Path, info: dict) -> None:
             **existing,
             "config": with_config_defaults(existing["config"]),
         }
+    if "config" in new:
+        # config_mapping leaves out fields at their defaults; fill both sides
+        new = {**new, "config": with_config_defaults(new["config"])}
     different = [
         k
         for k in GENERATION_SETTINGS

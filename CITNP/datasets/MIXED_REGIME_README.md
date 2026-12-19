@@ -75,6 +75,9 @@ design; the model sees the same information through `ctx_int`.
 | `qry_groups` | [1, 2, 3] | allowed G in grouped mode; each must divide `n_qry` and be ≤ min(`num_variables`) |
 | `max_abs_value` | 1e4 | resample a task if any generated value (reference, context or query) exceeds this in absolute value; keeps the float32 cast from overflowing |
 | `scm_filter` | None | MEC-invariant rejection filter on the SCM parameters (`linear_iw` / `linear_nig`, `normalise: false` only); see [SCM filter](#scm-filter). None draws the parameters once, as before |
+| `heldout_treatment_prob` | 0.0 | share of held-out-treatment tasks (grouped mode only): the context has an observational regime (≥ `n_obs_min` + 1 rows, the rest of `n_ctx`) and K ~ U{`heldout_other_regimes`} interventional regimes of U{`heldout_rows_per_regime`} rows on distinct nodes, none on the first question group's treatment T (uniform over the nodes; group 0 asks about T, the other groups are drawn as usual). `meta["heldout_treatment"]` is T (the key is absent for other tasks). 0 makes no extra random draw, so existing configs give the same tasks. Not supported with `same_numregimes_per_batch` |
+| `heldout_other_regimes` | (2, 4) | K range of held-out-treatment tasks, inclusive, capped at min(`k_max`, D − 1); only the K that fit in `n_ctx` are drawn |
+| `heldout_rows_per_regime` | (10, 75) | rows per regime of held-out-treatment tasks, inclusive; when `n_ctx` is too small for K regimes of the largest size, later regimes get a lower upper bound so the observational regime keeps ≥ `n_obs_min` + 1 rows |
 
 `qry_type_probs` puts only 10% of query rows on observational queries, because
 interventional prediction is the main target of the model.

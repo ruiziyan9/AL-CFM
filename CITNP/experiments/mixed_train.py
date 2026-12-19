@@ -78,6 +78,7 @@ from CITNP.datasets.mixed_regime_generator import (
     MixedRegimeConfig,
     MixedRegimeTaskDataset,
     assert_disjoint_splits,
+    config_mapping,
     with_config_defaults,
 )
 
@@ -710,7 +711,7 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
     # and dataclass defaults have been applied.
     with open(model_save_dir / "resolved_data_config.yaml", "w") as f:
         yaml.safe_dump(
-            _json_round_trip(dataclasses.asdict(data_cfg)), f, sort_keys=False
+            _json_round_trip(config_mapping(data_cfg)), f, sort_keys=False
         )
 
     if args.dataset_config:
