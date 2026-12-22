@@ -69,12 +69,13 @@ class Predictor(BasePredictor):
         act_out = F.gelu(self.pred(x))  # [B, N, D]
         D = self.num_outcome_nodes
 
-        out = self.output_layer(act_out)  # [B, N, 2 * D]
-        out = einops.rearrange(
-            out, "... n (h d) -> h ... n d", h=self.num_heads, d=D
-        )
-        mean, pre_std = out[0], out[1]
-        std = F.softplus(pre_std)  # [B, N, D]
+        with torch.amp.autocast(device_type=act_out.device.type, enabled=False):
+            out = self.output_layer(act_out.to(self.output_layer.weight.dtype))
+            out = einops.rearrange(
+                out, "... n (h d) -> h ... n d", h=self.num_heads, d=D
+            )
+            mean, pre_std = out[0], out[1]
+            std = F.softplus(pre_std)  # [B, N, D]
         return mean, std
 
 
@@ -87,14 +88,15 @@ class MoGPredictor(BasePredictor):
         D = self.num_outcome_nodes
         K = self.num_mixture_components
 
-        out = self.output_layer(act_out)  # [B, N, 3 * D * K]
-        out = einops.rearrange(
-            out, "b n (h d k) -> h b n d k", h=self.num_heads, d=D, k=K
-        )
+        with torch.amp.autocast(device_type=act_out.device.type, enabled=False):
+            out = self.output_layer(act_out.to(self.output_layer.weight.dtype))
+            out = einops.rearrange(
+                out, "b n (h d k) -> h b n d k", h=self.num_heads, d=D, k=K
+            )
 
-        mean, pre_std, logits = out[0], out[1], out[2]
-        std = F.softplus(pre_std)  # [B, N, D, K]
-        weights = F.softmax(logits, dim=-1)  # [B, N, D, K]
+            mean, pre_std, logits = out[0], out[1], out[2]
+            std = F.softplus(pre_std)  # [B, N, D, K]
+            weights = F.softmax(logits, dim=-1)  # [B, N, D, K]
         return mean, std, weights
 
 
@@ -241,14 +243,24 @@ class JointMoGPredictor(nn.Module):
             x = rows.reshape(x.shape)
         K, R = self.num_mixture_components, self.covariance_rank
         hidden = F.gelu(self.pred(x))  # [B, Nq, D, d_model]
-        # [B, Nq, D, K] -> [B, Nq, K, D]
-        component_mean = self.mean_layer(hidden).transpose(-1, -2)
-        # [B, Nq, D, K * R] -> [B, Nq, D, K, R] -> [B, Nq, K, D, R]
-        factor = self.factor_layer(hidden).unflatten(-1, (K, R))
-        covariance_factor = factor.transpose(-3, -2)
-        diagonal = F.softplus(self.diagonal_layer(hidden)) + self.minimum_variance
-        covariance_diagonal = diagonal.transpose(-1, -2)  # [B, Nq, K, D]
-        mixture_logits = self.logits_layer(hidden.mean(dim=-2))  # [B, Nq, K]
+        # Keep the distribution parameter projections and softplus in the head
+        # weights' full precision (FP32 under bf16 autocast) so small variances
+        # and tight component means are never quantised to 7-bit bf16 mantissa.
+        with torch.amp.autocast(device_type=hidden.device.type, enabled=False):
+            hidden_out = hidden.to(self.mean_layer.weight.dtype)
+            # [B, Nq, D, K] -> [B, Nq, K, D]
+            component_mean = self.mean_layer(hidden_out).transpose(-1, -2)
+            # [B, Nq, D, K * R] -> [B, Nq, D, K, R] -> [B, Nq, K, D, R]
+            factor = self.factor_layer(hidden_out).unflatten(-1, (K, R))
+            covariance_factor = factor.transpose(-3, -2)
+            diagonal = (
+                F.softplus(self.diagonal_layer(hidden_out))
+                + self.minimum_variance
+            )
+            covariance_diagonal = diagonal.transpose(-1, -2)  # [B, Nq, K, D]
+            mixture_logits = self.logits_layer(
+                hidden_out.mean(dim=-2)
+            )  # [B, Nq, K]
         return (
             component_mean,
             covariance_factor,

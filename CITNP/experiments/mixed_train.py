@@ -118,6 +118,7 @@ from CITNP.trainer.monitor_callbacks import OracleGapCallback, TrainStatsCallbac
 from CITNP.utils.config_files import load_config_mapping
 from CITNP.utils.configs import CausalInfModelConfig
 from CITNP.utils.default_args import (
+    _str_to_bool,
     build_default_args_parser,
     overwrite_debug_args,
 )
@@ -346,6 +347,17 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="weight decay (default: 0.0 for adam, 0.01 for adamw / muon; "
         "1D params, biases, norms and embeddings never get weight decay in "
         "adamw / muon)",
+    )
+    extra.add_argument(
+        "--amp_bf16",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="train with bfloat16 autocast (true/false; bare flag means true) "
+        "while keeping FP32 master weights / optimiser states, FP32 head "
+        "outputs, FP64 joint loss and FP32 evaluation; unlocks FlashAttention "
+        "and BF16 Tensor Cores on Ampere/Hopper GPUs",
     )
     extra.add_argument(
         "--oracle_bank",
@@ -641,6 +653,11 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
             for split in ("val", "test")
         )
 
+    # AMP requires FP32 master weights; default_args.py defaults --dtype to
+    # bfloat16, so promote to float32 unless the caller explicitly passed --dtype.
+    if args.amp_bf16 and "dtype" not in getattr(args, "_cli_explicit", ()):
+        args.dtype = "float32"
+
     model_cls, encoding = resolve_model_class(
         args.intervention_encoding, args.model_class, args.prediction_head
     )
@@ -815,6 +832,7 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
         "learning_rate": float(args.learning_rate),
         "lr_schedule": args.lr_schedule,
         "lr_warmup_ratio": float(args.lr_warmup_ratio),
+        "amp_bf16": bool(args.amp_bf16),
         "groups": [
             {
                 "name": g.get("name", f"group{i}"),
@@ -916,7 +934,13 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
         loggingconfig=loggingconfig,
         callbacks=callbacks,
         seed=args.seed,
+        amp_bf16=args.amp_bf16,
     )
+    if args.amp_bf16:
+        print(
+            "AMP: bfloat16 autocast enabled (FP32 master weights/optimiser, "
+            "FP32 head outputs, FP64 joint loss, FP32 eval)"
+        )
     if args.resume_full:
         restore_full_state(trainer, args.resume_full)
     return trainer, model_config

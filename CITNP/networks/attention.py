@@ -65,6 +65,8 @@ class BaseMultiHeadAttention(nn.Module, ABC):
         )
 
         if mask is not None:
+            if mask.is_floating_point() and mask.dtype != q.dtype:
+                mask = mask.to(q.dtype)
             if mask.ndim == 2:
                 mask = einops.repeat(
                     mask, "n1 n2 -> m h n1 n2", m=q.shape[0], h=self.num_heads

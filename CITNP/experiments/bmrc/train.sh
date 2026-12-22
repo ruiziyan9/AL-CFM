@@ -224,7 +224,7 @@ TRAIN_CMD=(python -u -m CITNP.experiments.mixed_train
   --data_config "$DATA_CFG"
   --model_config "$MODEL_CFG"
   ${DATASET_ARGS[@]+"${DATASET_ARGS[@]}"}
-  --device cuda --dtype float32
+  --device cuda --dtype float32 --amp_bf16 true
   --batch_size 256 --iterations_per_epoch 200 --epochs "$EPOCHS"
   --learning_rate 5e-4 --lr_warmup_ratio 0.02 --lr_schedule cosine
   --save_checkpoint_every_n_steps 2500 --val_iterations 50 --test_iterations 50
