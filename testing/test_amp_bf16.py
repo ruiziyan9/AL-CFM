@@ -224,3 +224,33 @@ def test_amp_bf16_promotes_default_dtype_to_fp32(tmp_path):
     trainer, _ = build_trainer(args, load_config(CONFIGS / "smoke_d5.yaml"))
     assert trainer.amp_bf16 is True
     assert trainer.train_dtype == torch.float32
+
+
+def test_chunked_sdpa_matches_unchunked_forward_and_backward(monkeypatch):
+    """Chunking large SDPA batch dims (e.g. node attention with B*G*N > 65535
+    under CUDA FlashAttention) must match unchunked SDPA exactly."""
+    from CITNP.networks import attention as attn_mod
+
+    torch.manual_seed(21)
+    q0 = torch.randn(10, 4, 5, 8, requires_grad=True)
+    k0 = torch.randn(10, 4, 5, 8, requires_grad=True)
+    v0 = torch.randn(10, 4, 5, 8, requires_grad=True)
+    q1 = q0.detach().clone().requires_grad_(True)
+    k1 = k0.detach().clone().requires_grad_(True)
+    v1 = v0.detach().clone().requires_grad_(True)
+    mask = torch.zeros(10, 4, 5, 5)
+    mask[..., -1] = float("-inf")
+
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q0, k0, v0, attn_mask=mask, scale=8**-0.5
+    )
+    monkeypatch.setattr(attn_mod, "_SDPA_MAX_BATCH", 3)
+    got = attn_mod._chunked_sdpa(q1, k1, v1, attn_mask=mask, scale=8**-0.5)
+    torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-6)
+
+    grad_out = torch.randn_like(ref)
+    ref.backward(grad_out)
+    got.backward(grad_out)
+    torch.testing.assert_close(q1.grad, q0.grad, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(k1.grad, k0.grad, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(v1.grad, v0.grad, atol=1e-6, rtol=1e-6)

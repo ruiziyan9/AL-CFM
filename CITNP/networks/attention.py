@@ -14,6 +14,40 @@ import einops
 import torch
 from torch import nn
 
+# CUDA FlashAttention-2 puts the batch dimension into gridDim.y, whose hardware
+# limit is 65,535. Node attention flattens (B * G * num_samples) into the batch
+# dimension, which easily exceeds 65,535; chunking keeps every launch well below
+# the limit while staying on FlashAttention with identical forward & backward.
+_SDPA_MAX_BATCH = 32768
+
+
+def _chunked_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: Optional[torch.Tensor],
+    scale: float,
+) -> torch.Tensor:
+    m = q.shape[0]
+    if m <= _SDPA_MAX_BATCH:
+        return nn.functional.scaled_dot_product_attention(  # pylint: disable=not-callable
+            q, k, v, attn_mask=attn_mask, scale=scale
+        )
+    chunks = []
+    for start in range(0, m, _SDPA_MAX_BATCH):
+        end = start + _SDPA_MAX_BATCH
+        mask_chunk = None if attn_mask is None else attn_mask[start:end]
+        chunks.append(
+            nn.functional.scaled_dot_product_attention(  # pylint: disable=not-callable
+                q[start:end],
+                k[start:end],
+                v[start:end],
+                attn_mask=mask_chunk,
+                scale=scale,
+            )
+        )
+    return torch.cat(chunks, dim=0)
+
 
 class BaseMultiHeadAttention(nn.Module, ABC):
     def __init__(
@@ -83,9 +117,7 @@ class BaseMultiHeadAttention(nn.Module, ABC):
         if self.linear:
             out = linear_attention(q, k, v, attn_mask=mask, scale=self.scale)
         else:
-            out = nn.functional.scaled_dot_product_attention(  # pylint: disable=not-callable
-                q, k, v, attn_mask=mask, scale=self.scale
-            )
+            out = _chunked_sdpa(q, k, v, attn_mask=mask, scale=self.scale)
 
         out = einops.rearrange(out, "m h n d -> m n (h d)")
         out = self.to_out(out)
