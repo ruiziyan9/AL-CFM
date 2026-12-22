@@ -61,7 +61,6 @@ import os
 
 import torch
 import yaml  # type: ignore[import-untyped]
-from torch.optim import Adam
 
 from CITNP.datasets.create_mixed_regime_chunks import load_config
 from CITNP.datasets.dataset_config import (
@@ -122,6 +121,7 @@ from CITNP.utils.default_args import (
     build_default_args_parser,
     overwrite_debug_args,
 )
+from CITNP.utils.muon import OPTIMIZER_CHOICES, build_optimizer
 from CITNP.utils.utils import (
     _generate_experiment_name,
     convert_trainerdict_to_config,
@@ -131,31 +131,36 @@ from CITNP.utils.utils import (
 
 class CosineLRCallback(Callback):
     """Linear warmup over `warmup_ratio` of training, then cosine decay from
-    base_lr to min_lr_ratio * base_lr. Sets the LR before every step."""
+    each param group's `initial_lr` to `min_lr_ratio * initial_lr`. Sets the LR
+    before every step, preserving LR ratios across multi-group optimizers
+    (e.g. Muon + AdamW)."""
 
     def __init__(
         self, base_lr: float, warmup_ratio: float, min_lr_ratio: float = 0.02
     ):
         self.base_lr = base_lr
         self.warmup_ratio = warmup_ratio
+        self.min_lr_ratio = min_lr_ratio
         self.min_lr = min_lr_ratio * base_lr
 
     def on_train_begin(self, trainer):
         self.total = max(1, trainer.total_train_steps)
         self.warmup = int(self.warmup_ratio * self.total)
+        for g in trainer.optimizer.param_groups:
+            g.setdefault("initial_lr", float(g["lr"]))
         print(f"Cosine LR: {self.warmup} warmup steps, {self.total} total steps.")
 
     def on_batch_begin(self, trainer, batch_idx):
         s = trainer.global_step
-        if s < self.warmup:
-            lr = self.base_lr * (s + 1) / self.warmup
+        if self.warmup > 0 and s < self.warmup:
+            mult = (s + 1) / self.warmup
         else:
             frac = (s - self.warmup) / max(1, self.total - self.warmup)
-            lr = self.min_lr + 0.5 * (self.base_lr - self.min_lr) * (
-                1 + math.cos(math.pi * min(1.0, frac))
+            mult = self.min_lr_ratio + 0.5 * (1.0 - self.min_lr_ratio) * (
+                1.0 + math.cos(math.pi * min(1.0, frac))
             )
         for g in trainer.optimizer.param_groups:
-            g["lr"] = lr
+            g["lr"] = g["initial_lr"] * mult
 
 
 MODEL_KEYS = (
@@ -314,6 +319,35 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--lr_schedule", choices=["constant", "cosine"], default="constant"
     )
     extra.add_argument(
+        "--optimizer",
+        choices=list(OPTIMIZER_CHOICES),
+        default="adam",
+        help="optimiser: adam (default), adamw, or muon (Muon for hidden 2D "
+        "transformer weights + AdamW for embeddings/norms/biases/heads)",
+    )
+    extra.add_argument(
+        "--muon_lr",
+        type=float,
+        default=None,
+        help="muon only: learning rate of the Muon 2D weight group (default: "
+        "--learning_rate; the 0.2 * sqrt(max(rows, columns)) update scaling "
+        "matches AdamW's update RMS, so one learning rate fits both)",
+    )
+    extra.add_argument(
+        "--muon_momentum",
+        type=float,
+        default=0.95,
+        help="muon only: Nesterov momentum beta (default: 0.95)",
+    )
+    extra.add_argument(
+        "--weight_decay",
+        type=float,
+        default=None,
+        help="weight decay (default: 0.0 for adam, 0.01 for adamw / muon; "
+        "1D params, biases, norms and embeddings never get weight decay in "
+        "adamw / muon)",
+    )
+    extra.add_argument(
         "--oracle_bank",
         default=None,
         help="pickle from `python -m CITNP.evaluation bank`; enables OracleGapCallback",
@@ -391,9 +425,16 @@ def restore_full_state(trainer, path) -> None:
         )
     trainer.model.load_state_dict(state["model_state_dict"])  # strict
     # Optimiser state is cast to the parameters' device at load time, so move
-    # the model first.
+    # the model first. Preserve initial_lr across load_state_dict so older
+    # checkpoints (saved before initial_lr existed) keep their base LRs.
     trainer.model.to(trainer.device)
+    fallback_initial_lrs = [
+        float(g.get("initial_lr", g["lr"]))
+        for g in trainer.optimizer.param_groups
+    ]
     trainer.optimizer.load_state_dict(state["optimizer_state_dict"])
+    for g, base in zip(trainer.optimizer.param_groups, fallback_initial_lrs):
+        g.setdefault("initial_lr", base)
     if trainer.scheduler is not None and state.get("scheduler_state_dict"):
         trainer.scheduler.load_state_dict(state["scheduler_state_dict"])
     trainer.global_step = step
@@ -751,6 +792,57 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
     if args.dataset_config:
         record_presimulated_data(args, chunk_directories, model_save_dir)
 
+    if args.muon_lr is not None and args.optimizer != "muon":
+        raise ValueError("--muon_lr only applies when --optimizer muon")
+    if args.muon_lr is not None and not args.muon_lr > 0:
+        raise ValueError(f"--muon_lr must be > 0, got {args.muon_lr}")
+    if not 0.0 <= args.muon_momentum < 1.0:
+        raise ValueError(
+            f"--muon_momentum must be in [0, 1), got {args.muon_momentum}"
+        )
+    if args.weight_decay is not None and args.weight_decay < 0.0:
+        raise ValueError(f"--weight_decay must be >= 0, got {args.weight_decay}")
+    optimizer = build_optimizer(
+        model,
+        optimizer_name=args.optimizer,
+        learning_rate=args.learning_rate,
+        muon_lr=args.muon_lr,
+        muon_momentum=args.muon_momentum,
+        weight_decay=args.weight_decay,
+    )
+    resolved_optimizer = {
+        "optimizer": args.optimizer,
+        "learning_rate": float(args.learning_rate),
+        "lr_schedule": args.lr_schedule,
+        "lr_warmup_ratio": float(args.lr_warmup_ratio),
+        "groups": [
+            {
+                "name": g.get("name", f"group{i}"),
+                "initial_lr": float(g["initial_lr"]),
+                "weight_decay": float(g.get("weight_decay", 0.0)),
+                **(
+                    {
+                        "use_muon": bool(g["use_muon"]),
+                        **(
+                            {
+                                "momentum": float(g["momentum"]),
+                                "ns_steps": int(g["ns_steps"]),
+                                "adjust_lr_fn": str(g["adjust_lr_fn"]),
+                            }
+                            if g["use_muon"]
+                            else {}
+                        ),
+                    }
+                    if "use_muon" in g
+                    else {}
+                ),
+            }
+            for i, g in enumerate(optimizer.param_groups)
+        ],
+    }
+    with open(model_save_dir / "resolved_optimizer_config.yaml", "w") as f:
+        yaml.safe_dump(resolved_optimizer, f, sort_keys=False)
+
     dataconfig, optimizerconfig, trainingconfig, loggingconfig = (
         convert_trainerdict_to_config(
             {
@@ -770,7 +862,7 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
                 "eval_dtype": "float32",
                 "pin_memory": True,
                 "learning_rate": args.learning_rate,
-                "optimizer": Adam(model.parameters(), lr=args.learning_rate),
+                "optimizer": optimizer,
                 "gradient_clip_val": 1.0,
                 "device": args.device,
                 # Upstream's validation plots expect upstream tuple batches.
