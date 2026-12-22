@@ -313,7 +313,10 @@ class MixedContextTrainer(CausalInferenceTrainer):
         if not math.isfinite(grad_norm):
             self.optimizer.zero_grad(set_to_none=True)
             return {"loss": loss.item(), "grad_norm": grad_norm, "skipped": 1.0}
-        if grad_norm > 1000 and getattr(self, "n_spikes_saved", 0) < 5:
+        spike_threshold = (
+            50.0 if getattr(self.model, "mean_loss_across_samples", False) else 1000.0
+        )
+        if grad_norm > spike_threshold and getattr(self, "n_spikes_saved", 0) < 5:
             self.n_spikes_saved = getattr(self, "n_spikes_saved", 0) + 1
             path = (
                 Path(self.loggingconfig.save_dir)

@@ -29,5 +29,5 @@ joint_covariance_rank: 5
 joint_minimum_variance: 1.0e-4
 joint_head_node_attention_layers: 0
 
-# loss: sum over each question group's query rows (as in all runs so far)
-mean_loss_across_samples: false
+# loss: mean over each question group's query rows 
+mean_loss_across_samples: True

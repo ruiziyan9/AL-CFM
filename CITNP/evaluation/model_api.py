@@ -89,7 +89,7 @@ def build_model(
         num_nodes=num_nodes,
         sample_attn_mode=m["sample_attn_mode"],
         linear_attention=m.get("linear_attention", False),
-        mean_loss_across_samples=False,
+        mean_loss_across_samples=bool(m.get("mean_loss_across_samples", True)),
         device=device,
         dtype="float32",
         num_mixture_components=m["num_mixture_components"],

@@ -118,7 +118,10 @@ from CITNP.trainer.mixed_context_trainer import MixedContextTrainer
 from CITNP.trainer.monitor_callbacks import OracleGapCallback, TrainStatsCallback
 from CITNP.utils.config_files import load_config_mapping
 from CITNP.utils.configs import CausalInfModelConfig
-from CITNP.utils.default_args import overwrite_debug_args, parse_default_args
+from CITNP.utils.default_args import (
+    build_default_args_parser,
+    overwrite_debug_args,
+)
 from CITNP.utils.utils import (
     _generate_experiment_name,
     convert_trainerdict_to_config,
@@ -193,6 +196,36 @@ def resolved_data_options(args: argparse.Namespace) -> dict:
     return {
         "same_numregimes_per_batch": bool(args.same_numregimes_per_batch),
     }
+
+
+def _parse_with_explicit(
+    parser: argparse.ArgumentParser,
+    argv: list[str],
+    *,
+    known_only: bool = False,
+) -> tuple[argparse.Namespace, list[str], set[str]]:
+    """Parse `argv` and return (namespace, remaining_argv, explicit_dests),
+    where `explicit_dests` are the argument destinations actually given on the
+    command line (even when the passed value equals the parser default)."""
+    if known_only:
+        ns, rest = parser.parse_known_args(argv)
+    else:
+        ns, rest = parser.parse_args(argv), []
+    saved = [(a, a.default) for a in parser._actions]
+    try:
+        for a, _ in saved:
+            if a.dest != "help":
+                a.default = argparse.SUPPRESS
+        explicit_ns = (
+            parser.parse_known_args(argv)[0]
+            if known_only
+            else parser.parse_args(argv)
+        )
+        explicit = set(vars(explicit_ns))
+    finally:
+        for a, d in saved:
+            a.default = d
+    return ns, rest, explicit
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -301,28 +334,27 @@ def parse_args(argv=None) -> argparse.Namespace:
         "optimiser, step 0, new schedule). To continue an interrupted run use "
         "--resume_full",
     )
-    argv = sys.argv[1:] if argv is None else argv
-    mixed, rest = extra.parse_known_args(argv)
-    # parse_default_args reads sys.argv itself.
-    old_argv = sys.argv
-    try:
-        sys.argv = [old_argv[0], *rest]
-        args = parse_default_args()
-    finally:
-        sys.argv = old_argv
+    argv = sys.argv[1:] if argv is None else list(argv)
+    mixed, rest, extra_explicit = _parse_with_explicit(
+        extra, argv, known_only=True
+    )
+    default_parser = build_default_args_parser()
+    args, _, default_explicit = _parse_with_explicit(default_parser, rest)
     for k, v in vars(mixed).items():
         setattr(args, k, v)
+    args._cli_explicit = extra_explicit | default_explicit
     return args
 
 
 def apply_model_config(args: argparse.Namespace) -> None:
-    """Copy the --model_config YAML onto args (YAML values override the
-    command line, as before), except that a selection key given in both
-    places must have the same value. The YAML is read with everything it
-    inherits through `extends` (CITNP/utils/config_files.py)."""
+    """Apply the --model_config YAML onto args with standard precedence:
+    explicit CLI flags > YAML > defaults, except that a selection key given in
+    both places with different values raises ValueError. The YAML is read with
+    everything it inherits through `extends` (CITNP/utils/config_files.py)."""
     if not args.model_config:
         return
     cfg = load_config_mapping(args.model_config)
+    cli_explicit: set[str] = set(getattr(args, "_cli_explicit", ()))
     for k, v in cfg.items():
         if k not in MODEL_KEYS:
             raise ValueError(f"Unknown model_config key {k!r}")
@@ -332,6 +364,8 @@ def apply_model_config(args: argparse.Namespace) -> None:
                 f"{k}={current!r} on the command line contradicts "
                 f"{k}={v!r} in {args.model_config}"
             )
+        if k in cli_explicit:
+            continue
         setattr(args, k, v)
 
 

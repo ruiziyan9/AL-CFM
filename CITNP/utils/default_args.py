@@ -5,9 +5,22 @@ Default arguments for the CITNP package.
 import argparse
 
 
-def parse_default_args():
+def _str_to_bool(value: str | bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    lowered = value.strip().lower()
+    if lowered in ("true", "t", "1", "yes", "y"):
+        return True
+    if lowered in ("false", "f", "0", "no", "n"):
+        return False
+    raise argparse.ArgumentTypeError(
+        f"expected a boolean (true/false), got {value!r}"
+    )
+
+
+def build_default_args_parser() -> argparse.ArgumentParser:
     """
-    Parses command-line arguments for the CITNP package, using defaults that
+    Build the argument parser for the CITNP package, using defaults that
     match return_default_args() from your script.
     """
     parser = argparse.ArgumentParser(
@@ -88,15 +101,19 @@ def parse_default_args():
     )
     parser.add_argument(
         "--linear_attention",
-        action="store_true",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
         default=False,
-        help="Whether to use linear attention.",
+        help="Whether to use linear attention (true/false; bare flag means true).",
     )
     parser.add_argument(
         "--mean_loss_across_samples",
-        action="store_true",
-        default=False,
-        help="Whether to average the loss across samples.",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
+        default=True,
+        help="Whether to average the loss across samples (true/false; bare flag means true).",
     )
     # MoG args
     parser.add_argument(
@@ -217,7 +234,15 @@ def parse_default_args():
         help="Checkpoint path for testing.",
     )
 
-    return parser.parse_args()
+    return parser
+
+
+def parse_default_args(argv=None):
+    """
+    Parses command-line arguments for the CITNP package, using defaults that
+    match return_default_args() from your script.
+    """
+    return build_default_args_parser().parse_args(argv)
 
 
 def overwrite_debug_args(args):

@@ -73,3 +73,65 @@ def test_resolved_data_options(tmp_path, flag):
     assert options == {"same_numregimes_per_batch": flag}
     resolved = yaml.safe_load((run / "resolved_model_config.yaml").read_text())
     assert "same_numregimes_per_batch" not in resolved
+
+
+def test_cli_overrides_yaml_precedence(tmp_path):
+    """Standard precedence: explicit CLI flags > YAML > defaults, even when
+    the explicit CLI value equals the parser default."""
+    yml = tmp_path / "model.yaml"
+    yml.write_text(
+        yaml.safe_dump(
+            {
+                "d_model": 16,
+                "emb_depth": 2,
+                "dim_feedforward": 32,
+                "nhead": 4,
+                "num_layers_encoder": 2,
+                "sample_attn_mode": "MHCA",
+                "num_mixture_components": 3,
+                "prediction_head": "joint",
+                "joint_covariance_rank": 6,
+                "mean_loss_across_samples": False,
+            }
+        )
+    )
+    # No CLI overrides -> YAML wins over defaults.
+    _, run_yaml = _trainer(tmp_path, "from_yaml", yml)
+    res_yaml = yaml.safe_load((run_yaml / "resolved_model_config.yaml").read_text())
+    assert res_yaml["d_model"] == 16
+    assert res_yaml["joint_covariance_rank"] == 6
+    assert res_yaml["mean_loss_across_samples"] is False
+
+    # Explicit CLI overrides -> CLI wins over YAML (even when passing the
+    # default value: --d_model 256 and --mean_loss_across_samples).
+    _, run_cli = _trainer(
+        tmp_path,
+        "from_cli",
+        yml,
+        "--d_model", "256",
+        "--joint_covariance_rank", "4",
+        "--mean_loss_across_samples",
+    )
+    res_cli = yaml.safe_load((run_cli / "resolved_model_config.yaml").read_text())
+    assert res_cli["d_model"] == 256
+    assert res_cli["joint_covariance_rank"] == 4
+    assert res_cli["mean_loss_across_samples"] is True
+
+    # --mean_loss_across_samples false overrides mean_loss_across_samples: true.
+    yml_true = tmp_path / "model_true.yaml"
+    yml_true.write_text(
+        yaml.safe_dump(
+            {
+                **yaml.safe_load(yml.read_text()),
+                "mean_loss_across_samples": True,
+            }
+        )
+    )
+    _, run_no = _trainer(
+        tmp_path,
+        "from_no_flag",
+        yml_true,
+        "--mean_loss_across_samples", "false",
+    )
+    res_no = yaml.safe_load((run_no / "resolved_model_config.yaml").read_text())
+    assert res_no["mean_loss_across_samples"] is False

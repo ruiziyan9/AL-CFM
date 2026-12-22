@@ -174,6 +174,11 @@ if [ -n "$DATASET_CONFIG" ]; then
 presimulated_train_data=$TRAIN_DATA_FINGERPRINT"
   DATASET_ARGS=(--dataset_config "$DATASET_CONFIG" --data_root "$DATA_ROOT")
 fi
+if [ -n "$EXTRA_ARGS" ]; then
+  EXTRA_HASH=$(printf '%s' "$EXTRA_ARGS" | sha1sum | cut -c1-10)
+  WANT_HASHES="$WANT_HASHES
+extra_args=$EXTRA_HASH"
+fi
 
 # Resume decision: RESUME is "" or "--resume_full <ckpt>"; abort on mismatch.
 RESUME=""
