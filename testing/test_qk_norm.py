@@ -185,3 +185,34 @@ def test_qk_norm_config_precedence_and_model_api_round_trip(tmp_path):
     legacy_yaml.write_text(yaml.safe_dump(cfg_dict))
     loaded = load_model(str(ckpt), str(legacy_yaml), device="cpu", num_nodes=5)
     assert not any("q_norm" in k for k in loaded.state_dict())
+
+
+def test_apply_rms_norm_keeps_bf16_activations_and_fp32_weight_grad():
+    """apply_rms_norm keeps BF16 activations in BF16 (no FP32 activation copy)
+    while accumulating gradients into the FP32 master weight."""
+    from CITNP.networks.attention import apply_rms_norm
+
+    torch.manual_seed(7)
+    norm_ref = torch.nn.RMSNorm(16, eps=1e-6)
+    with torch.no_grad():
+        norm_ref.weight.uniform_(0.5, 2.0)
+    norm_fast = torch.nn.RMSNorm(16, eps=1e-6)
+    norm_fast.load_state_dict(norm_ref.state_dict())
+
+    x_ref = torch.randn(4, 5, 4, 16, dtype=torch.bfloat16, requires_grad=True)
+    x_fast = x_ref.detach().clone().requires_grad_(True)
+
+    y_ref = norm_ref(x_ref.to(torch.float32)).to(torch.bfloat16)
+    y_fast = apply_rms_norm(norm_fast, x_fast)
+    assert y_fast.dtype == torch.bfloat16
+    torch.testing.assert_close(y_fast, y_ref, atol=2e-2, rtol=2e-2)
+
+    grad_out = torch.randn_like(y_ref)
+    y_ref.backward(grad_out)
+    y_fast.backward(grad_out)
+    assert norm_fast.weight.grad is not None
+    assert norm_fast.weight.grad.dtype == torch.float32
+    torch.testing.assert_close(
+        norm_fast.weight.grad, norm_ref.weight.grad, atol=5e-2, rtol=2e-2
+    )
+    torch.testing.assert_close(x_fast.grad, x_ref.grad, atol=5e-2, rtol=2e-2)

@@ -14,6 +14,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from CITNP.networks.attention import apply_rms_norm
+
 
 def to_variable_sets(h: Tensor) -> Tensor:
     """[B, N, D, d] -> [B, D, N, d]: one set of rows per (task, variable)."""
@@ -98,8 +100,8 @@ class MaskedSetAttentionLayer(nn.Module):
         k = self._split(self.to_k(xkv))
         v = self._split(self.to_v(xkv))
         if self.q_norm is not None:
-            q = self.q_norm(q.to(self.q_norm.weight.dtype)).to(v.dtype)
-            k = self.k_norm(k.to(self.k_norm.weight.dtype)).to(v.dtype)
+            q = apply_rms_norm(self.q_norm, q)
+            k = apply_rms_norm(self.k_norm, k)
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=None if mask is None else mask[:, None]
         )  # [B, D * H, L, d / H]

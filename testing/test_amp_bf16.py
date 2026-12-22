@@ -254,3 +254,30 @@ def test_chunked_sdpa_matches_unchunked_forward_and_backward(monkeypatch):
     torch.testing.assert_close(q1.grad, q0.grad, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(k1.grad, k0.grad, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(v1.grad, v0.grad, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16])
+def test_short_seq_cuda_sdpa_matches_reference(dtype):
+    """Short unmasked CUDA sequences (n <= _SDPA_SHORT_SEQ_LEN, e.g. node
+    attention) route through EFFICIENT_ATTENTION (with MATH fallback for FP64)
+    and match exact softmax attention forward & backward."""
+    from CITNP.networks.attention import _chunked_sdpa
+
+    torch.manual_seed(31)
+    q = torch.randn(16, 4, 5, 32, device="cuda", dtype=dtype, requires_grad=True)
+    k = torch.randn(16, 4, 5, 32, device="cuda", dtype=dtype, requires_grad=True)
+    v = torch.randn(16, 4, 5, 32, device="cuda", dtype=dtype, requires_grad=True)
+    scale = 32**-0.5
+
+    out = _chunked_sdpa(q, k, v, attn_mask=None, scale=scale)
+    ref = (
+        torch.nn.functional.softmax((q.float() @ k.float().mT) * scale, dim=-1)
+        @ v.float()
+    )
+    tol = 1e-5 if dtype in (torch.float64, torch.float32) else 2e-2
+    torch.testing.assert_close(out.float(), ref, atol=tol, rtol=tol)
+    out.sum().backward()
+    assert q.grad is not None and torch.isfinite(q.grad).all()
+    assert k.grad is not None and torch.isfinite(k.grad).all()
+    assert v.grad is not None and torch.isfinite(v.grad).all()

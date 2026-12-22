@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from CITNP.models.regime_axis_full.packing import RegimePacking, gather_keys
+from CITNP.networks.attention import apply_rms_norm
 
 
 class TwoStageRegimeAttentionLayer(nn.Module):
@@ -124,8 +125,8 @@ class TwoStageRegimeAttentionLayer(nn.Module):
         k = self._pack_heads(self.to_k(context), packing.index)
         v = self._pack_heads(self.to_v(context), packing.index)
         if self.q_norm is not None:
-            q = self.q_norm(q.to(self.q_norm.weight.dtype)).to(v.dtype)
-            k = self.k_norm(k.to(self.k_norm.weight.dtype)).to(v.dtype)
+            q = apply_rms_norm(self.q_norm, q)
+            k = apply_rms_norm(self.k_norm, k)
         # [B, R, 1, 1, N], broadcast over variables, heads and readers.
         mask = packing.key_mask[:, :, None, None, :]
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
@@ -159,8 +160,8 @@ class TwoStageRegimeAttentionLayer(nn.Module):
         k = k.view(B, D, L, R, H, d // H).transpose(3, 4)
         v = msg.view(B, D, L, R, H, d // H).transpose(3, 4)
         if self.regime_q_norm is not None:
-            q = self.regime_q_norm(q.to(self.regime_q_norm.weight.dtype)).to(v.dtype)
-            k = self.regime_k_norm(k.to(self.regime_k_norm.weight.dtype)).to(v.dtype)
+            q = apply_rms_norm(self.regime_q_norm, q)
+            k = apply_rms_norm(self.regime_k_norm, k)
         # q [B, D, L, H, 1, d / H]; k, v [B, D, L, H, R, d / H]
         mask = present[:, None, None, None, None, :]
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
