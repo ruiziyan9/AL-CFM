@@ -171,6 +171,7 @@ class JointMoGPredictor(nn.Module):
         node_attention_layers: int,
         nhead: int,
         dim_feedforward: int,
+        qk_norm: bool = False,
     ):
         super().__init__()
         if num_mixture_components < 1:
@@ -194,6 +195,7 @@ class JointMoGPredictor(nn.Module):
                 norm_first=True,
                 activation=nn.GELU(),
                 linear=False,
+                qk_norm=qk_norm,
             )
             for _ in range(node_attention_layers)
         )

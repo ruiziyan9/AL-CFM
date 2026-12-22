@@ -53,20 +53,26 @@ class TwoStageRegimeAttentionLayer(nn.Module):
         dropout: float,
         count_feature: bool,
         own_marker: bool,
+        qk_norm: bool = False,
     ):
         super().__init__()
         if d_model % nhead:
             raise ValueError("d_model must be divisible by nhead")
         self.nhead = nhead
+        head_dim = d_model // nhead
         # stage 1: reader -> rows of one regime
         self.to_q = nn.Linear(d_model, d_model, bias=False)
         self.to_k = nn.Linear(d_model, d_model, bias=False)
         self.to_v = nn.Linear(d_model, d_model, bias=False)
+        self.q_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else None
+        self.k_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else None
         self.count = nn.Linear(1, d_model) if count_feature else None
         self.e_own = nn.Parameter(torch.zeros(d_model)) if own_marker else None
         # stage 2: reader -> regime messages
         self.regime_q = nn.Linear(d_model, d_model, bias=False)
         self.regime_k = nn.Linear(d_model, d_model, bias=False)
+        self.regime_q_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else None
+        self.regime_k_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else None
         self.regime_norm = nn.LayerNorm(d_model)
         self.to_out = nn.Sequential(
             nn.Linear(d_model, d_model), nn.Dropout(dropout)
@@ -117,6 +123,9 @@ class TwoStageRegimeAttentionLayer(nn.Module):
         q = q.reshape(B, 1, D * H, L, d // H)
         k = self._pack_heads(self.to_k(context), packing.index)
         v = self._pack_heads(self.to_v(context), packing.index)
+        if self.q_norm is not None:
+            q = self.q_norm(q.to(self.q_norm.weight.dtype)).to(v.dtype)
+            k = self.k_norm(k.to(self.k_norm.weight.dtype)).to(v.dtype)
         # [B, R, 1, 1, N], broadcast over variables, heads and readers.
         mask = packing.key_mask[:, :, None, None, :]
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
@@ -149,6 +158,9 @@ class TwoStageRegimeAttentionLayer(nn.Module):
         k = self.regime_k(self.regime_norm(msg))
         k = k.view(B, D, L, R, H, d // H).transpose(3, 4)
         v = msg.view(B, D, L, R, H, d // H).transpose(3, 4)
+        if self.regime_q_norm is not None:
+            q = self.regime_q_norm(q.to(self.regime_q_norm.weight.dtype)).to(v.dtype)
+            k = self.regime_k_norm(k.to(self.regime_k_norm.weight.dtype)).to(v.dtype)
         # q [B, D, L, H, 1, d / H]; k, v [B, D, L, H, R, d / H]
         mask = present[:, None, None, None, None, :]
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)

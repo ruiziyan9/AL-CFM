@@ -71,10 +71,11 @@ def golden_inputs() -> dict:
 
 
 def build() -> torch.nn.Module:
-    """The layer-wise model with the separate flag network, as recorded (the
-    dataclass default was separate when the fixture was written)."""
+    """The layer-wise model with the separate flag network and no QK-Norm, as
+    recorded (before share_intervention_encoder and qk_norm existed)."""
     cfg = tiny_config()
     cfg.share_intervention_encoder = False
+    cfg.qk_norm = False
     torch.manual_seed(0)
     return LayerwiseMixedContextMoGModel(cfg).eval()
 

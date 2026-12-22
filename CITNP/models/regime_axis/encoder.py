@@ -52,6 +52,7 @@ class RegimeAxisEncoder(CausalInfEncoder):
         num_memory_tokens: int = 4,
         target_flag: str = "injected",
         count_feature: bool = True,
+        qk_norm: bool = False,
     ):
         if linear_attention:
             raise ValueError("reg_axis does not support linear_attention=True")
@@ -65,6 +66,7 @@ class RegimeAxisEncoder(CausalInfEncoder):
             dtype=dtype,
             emb_depth=emb_depth,
             dropout=dropout,
+            qk_norm=qk_norm,
         )
         del self.encoder  # upstream transformer stack, unused
         n = num_layers // 2 if num_blocks is None else num_blocks
@@ -79,6 +81,7 @@ class RegimeAxisEncoder(CausalInfEncoder):
                 num_memory_tokens=num_memory_tokens,
                 count_feature=count_feature,
                 feedback=i < n - 1,
+                qk_norm=qk_norm,
             )
             for i in range(n)
         )

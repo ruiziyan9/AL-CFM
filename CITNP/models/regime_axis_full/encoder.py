@@ -57,6 +57,7 @@ class RegimeAxisFullEncoder(CausalInfEncoder):
         num_blocks: Optional[int] = None,
         target_flag: str = "injected",
         count_feature: bool = True,
+        qk_norm: bool = False,
     ):
         if linear_attention:
             raise ValueError(
@@ -72,6 +73,7 @@ class RegimeAxisFullEncoder(CausalInfEncoder):
             dtype=dtype,
             emb_depth=emb_depth,
             dropout=dropout,
+            qk_norm=qk_norm,
         )
         del self.encoder  # upstream transformer stack, unused
         n = num_layers // 2 if num_blocks is None else num_blocks
@@ -84,6 +86,7 @@ class RegimeAxisFullEncoder(CausalInfEncoder):
                 dim_feedforward=dim_feedforward,
                 dropout=dropout or 0.0,
                 count_feature=count_feature,
+                qk_norm=qk_norm,
             )
             for _ in range(n)
         )

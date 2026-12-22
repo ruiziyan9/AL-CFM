@@ -58,6 +58,7 @@ class BaseMultiHeadAttention(nn.Module, ABC):
         head_dim: int,
         p_dropout: float = 0.0,
         linear: bool = False,
+        qk_norm: bool = False,
     ):
         super().__init__()
 
@@ -72,6 +73,8 @@ class BaseMultiHeadAttention(nn.Module, ABC):
         self.to_q = nn.Linear(qk_dim, inner_dim, bias=False)
         self.to_k = nn.Linear(qk_dim, inner_dim, bias=False)
         self.to_v = nn.Linear(v_dim, inner_dim, bias=False)
+        self.q_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else None
+        self.k_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else None
         self.to_out = (
             nn.Sequential(nn.Linear(inner_dim, v_dim), nn.Dropout(p_dropout))
             if project_out
@@ -97,6 +100,11 @@ class BaseMultiHeadAttention(nn.Module, ABC):
             ),
             (q, k, v),
         )
+        if self.q_norm is not None:
+            # Run RMSNorm in weight dtype (FP32 under BF16 autocast) so fused
+            # RMSNorm dispatches cleanly, then cast back to v.dtype for FlashAttention.
+            q = self.q_norm(q.to(self.q_norm.weight.dtype)).to(v.dtype)
+            k = self.k_norm(k.to(self.k_norm.weight.dtype)).to(v.dtype)
 
         if mask is not None:
             if mask.is_floating_point() and mask.dtype != q.dtype:

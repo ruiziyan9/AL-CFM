@@ -49,6 +49,7 @@ class ExtraNodeMixedCausalInfEncoder(CausalInfEncoder):
         sample_attn_mode: str = "MHSA",
         linear_attention: bool = False,
         scale_conditioning: str = "none",
+        qk_norm: bool = False,
     ):
         super().__init__(
             d_model=d_model,
@@ -62,6 +63,7 @@ class ExtraNodeMixedCausalInfEncoder(CausalInfEncoder):
             dropout=dropout,
             sample_attn_mode=sample_attn_mode,
             linear_attention=linear_attention,
+            qk_norm=qk_norm,
         )
         self.num_nodes = num_nodes
         self.index_embedding = nn.Embedding(num_nodes, d_model)

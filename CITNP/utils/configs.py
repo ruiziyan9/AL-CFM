@@ -46,6 +46,8 @@ class CausalInfModelConfig(BaseModelConfig):
     joint_minimum_variance: float = 1.0e-4  # standardised scale
     # self-attention layers over each query row's variables before the head
     joint_head_node_attention_layers: int = 0
+    # Per-head RMSNorm on Q and K before attention (Gemma 3 / Qwen3 / Kumo).
+    qk_norm: bool = True
 
 
 @dataclass

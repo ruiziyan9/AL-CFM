@@ -54,15 +54,23 @@ class MaskedSetAttentionLayer(nn.Module):
     """
 
     def __init__(
-        self, d_model: int, nhead: int, dim_feedforward: int, dropout: float
+        self,
+        d_model: int,
+        nhead: int,
+        dim_feedforward: int,
+        dropout: float,
+        qk_norm: bool = False,
     ):
         super().__init__()
         if d_model % nhead:
             raise ValueError("d_model must be divisible by nhead")
         self.nhead = nhead
+        head_dim = d_model // nhead
         self.to_q = nn.Linear(d_model, d_model, bias=False)
         self.to_k = nn.Linear(d_model, d_model, bias=False)
         self.to_v = nn.Linear(d_model, d_model, bias=False)
+        self.q_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else None
+        self.k_norm = nn.RMSNorm(head_dim, eps=1e-6) if qk_norm else None
         self.to_out = nn.Sequential(
             nn.Linear(d_model, d_model), nn.Dropout(dropout)
         )
@@ -89,6 +97,9 @@ class MaskedSetAttentionLayer(nn.Module):
         q = self._split(self.to_q(xq))
         k = self._split(self.to_k(xkv))
         v = self._split(self.to_v(xkv))
+        if self.q_norm is not None:
+            q = self.q_norm(q.to(self.q_norm.weight.dtype)).to(v.dtype)
+            k = self.k_norm(k.to(self.k_norm.weight.dtype)).to(v.dtype)
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=None if mask is None else mask[:, None]
         )  # [B, D * H, L, d / H]

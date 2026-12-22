@@ -58,6 +58,7 @@ class RegimeAxisBlock(nn.Module):
         num_memory_tokens: int,
         count_feature: bool,
         feedback: bool,
+        qk_norm: bool = False,
     ):
         super().__init__()
         up = dict(
@@ -69,11 +70,12 @@ class RegimeAxisBlock(nn.Module):
             norm_first=True,
             activation=nn.GELU(),
             linear=False,
+            qk_norm=qk_norm,
         )
         self.K = num_memory_tokens
         self.var_attn = MultiHeadSelfAttentionLayer(**up)
         self.sample_attn = MaskedSetAttentionLayer(
-            d_model, nhead, dim_feedforward, dropout
+            d_model, nhead, dim_feedforward, dropout, qk_norm=qk_norm
         )
         self.pool = RegimeMemoryPool(
             d_model,
@@ -82,6 +84,7 @@ class RegimeAxisBlock(nn.Module):
             dropout,
             num_memory_tokens,
             count_feature,
+            qk_norm=qk_norm,
         )
         self.regime_attn = MultiHeadSelfAttentionLayer(**up)
         self.feedback = MultiHeadCrossAttentionLayer(**up) if feedback else None

@@ -49,6 +49,7 @@ class RegimeMemoryPool(nn.Module):
         dropout: float,
         num_memory_tokens: int,
         count_feature: bool,
+        qk_norm: bool = False,
     ):
         super().__init__()
         if num_memory_tokens < 1:
@@ -56,7 +57,7 @@ class RegimeMemoryPool(nn.Module):
         self.K = num_memory_tokens
         self.q_mem = nn.Parameter(torch.randn(num_memory_tokens, d_model))
         self.attn = MaskedSetAttentionLayer(
-            d_model, nhead, dim_feedforward, dropout
+            d_model, nhead, dim_feedforward, dropout, qk_norm=qk_norm
         )
         self.count = nn.Linear(1, d_model) if count_feature else None
 

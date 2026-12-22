@@ -108,6 +108,14 @@ def build_default_args_parser() -> argparse.ArgumentParser:
         help="Whether to use linear attention (true/false; bare flag means true).",
     )
     parser.add_argument(
+        "--qk_norm",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
+        default=True,
+        help="Whether to apply per-head RMSNorm to Q and K before attention (true/false; bare flag means true).",
+    )
+    parser.add_argument(
         "--mean_loss_across_samples",
         type=_str_to_bool,
         nargs="?",

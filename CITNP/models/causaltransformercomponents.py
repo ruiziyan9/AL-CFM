@@ -257,6 +257,7 @@ class CausalInfEncoder(nn.Module):
         dropout: Optional[float] = 0.0,
         sample_attn_mode: str = "MHSA",
         linear_attention: bool = False,
+        qk_norm: bool = False,
     ):
         assert d_model % nhead == 0, "d_model must be divisible by nhead"
         super(CausalInfEncoder, self).__init__()
@@ -286,6 +287,7 @@ class CausalInfEncoder(nn.Module):
             norm_first=True,
             activation=nn.GELU(),
             linear=linear_attention,
+            qk_norm=qk_norm,
         )
         if sample_attn_mode == "MHCA":
             module_mhca = partial(
@@ -298,6 +300,7 @@ class CausalInfEncoder(nn.Module):
                 norm_first=True,
                 activation=nn.GELU(),
                 linear=linear_attention,
+                qk_norm=qk_norm,
             )
             sample_layers = _get_clones(
                 (module_mhsa, module_mhca), num_layers // 2

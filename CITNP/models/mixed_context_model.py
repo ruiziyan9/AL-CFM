@@ -126,6 +126,7 @@ class MixedCausalInfEncoder(CausalInfEncoder):
         sample_attn_mode: str = "MHSA",
         linear_attention: bool = False,
         scale_conditioning: str = "none",
+        qk_norm: bool = False,
     ):
         super().__init__(
             d_model=d_model,
@@ -139,6 +140,7 @@ class MixedCausalInfEncoder(CausalInfEncoder):
             dropout=dropout,
             sample_attn_mode=sample_attn_mode,
             linear_attention=linear_attention,
+            qk_norm=qk_norm,
         )
         self.context_intervened = build_mlp(
             dim_in=1, dim_hid=d_model, dim_out=d_model, depth=emb_depth
@@ -437,6 +439,7 @@ class _MixedContextMixin(MarginalPredictionHeadMixin):
             sample_attn_mode=self.sample_attn_mode,
             linear_attention=self.linear_attention,
             scale_conditioning=self.scale_conditioning,
+            qk_norm=self.qk_norm,
             **self._extra_encoder_kwargs(config),
         )
 
