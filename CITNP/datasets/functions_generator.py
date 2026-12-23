@@ -159,6 +159,26 @@ class LinearNIG:
         self.weight_mean = prior.weight_mean
         self.weight = None
         self.sign = None  # +-1 per edge when weight_mean > 0, else None
+        # Set by `set_parameters` (the SCM filter): the call then uses these
+        # weights instead of drawing them.
+        self._fixed_weight = None
+
+    def set_parameters(
+        self, var: float, weight: np.ndarray, sign: np.ndarray | None = None
+    ) -> None:
+        """Fix the noise variance and the weights (one per parent, in
+        ascending parent index) to values drawn elsewhere from the same prior,
+        e.g. by `CITNP.datasets.scm_filter.draw_filtered`. The call then draws
+        only the noise."""
+        weight = np.asarray(weight, dtype=np.float64).reshape(-1, 1)
+        if weight.shape[0] != self.num_parents:
+            raise ValueError(
+                f"{weight.shape[0]} weights for a node with {self.num_parents} parents"
+            )
+        self.var = np.array([float(var)])
+        self._fixed_weight = weight
+        if sign is not None and self.weight_mean > 0.0:
+            self.sign = np.asarray(sign, dtype=np.float64).reshape(-1, 1)
 
     # LinearNIGLegacy names (root / non-root variance); consumers read these.
     @property
@@ -179,6 +199,16 @@ class LinearNIG:
             input_num = inputs.shape[-1]
             if input_num == 0:
                 return np.random.normal(
+                    loc=0, scale=np.sqrt(self.var), size=(inputs.shape[0], 1)
+                )
+            if self._fixed_weight is not None:
+                if self._fixed_weight.shape[0] != inputs.shape[1]:
+                    raise ValueError(
+                        f"fixed weights for {self._fixed_weight.shape[0]} parents, "
+                        f"called with {inputs.shape[1]}"
+                    )
+                self.weight = self._fixed_weight
+                return np.dot(inputs, self.weight) + np.random.normal(
                     loc=0, scale=np.sqrt(self.var), size=(inputs.shape[0], 1)
                 )
             weight = np.random.normal(

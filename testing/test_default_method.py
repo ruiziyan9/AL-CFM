@@ -77,6 +77,13 @@ EXPECTED = {
     CONFIGS / "oracle_d5_model_m_layerwise_stats_shared_joint.yaml": (
         "JointLayerwiseMixedContextMoGModel", True,
     ),
+    CONFIGS / "oracle_d5_model_l_layerwise_stats_shared_joint.yaml": (
+        "JointLayerwiseMixedContextMoGModel", True,
+    ),
+    # joint prediction head (extra-node)
+    CONFIGS / "oracle_d5_model_l5_extra_node_stats_joint.yaml": (
+        "JointExtraNodeMixedContextMoGModel", None,
+    ),
     # fixtures of the abandoned r1 encoding (evaluation regression tests)
     FIXTURES / "r1_model_s.yaml": ("MixedContextMoGModel", None),
     FIXTURES / "r1_model_m.yaml": ("MixedContextMoGModel", None),

@@ -211,7 +211,7 @@ def capture_transformer_inputs(model):
     )
 
 
-def tiny_model_yaml(path, share=None):
+def tiny_model_yaml(path, share=None, qk_norm=None):
     c = tiny_config()
     m = {
         "d_model": c.d_model,
@@ -225,6 +225,8 @@ def tiny_model_yaml(path, share=None):
     }
     if share is not None:
         m["share_intervention_encoder"] = share
+    if qk_norm is not None:
+        m["qk_norm"] = qk_norm
     path.write_text(yaml.safe_dump(m))
     return str(path)
 
@@ -262,7 +264,10 @@ def test_existing_layerwise_checkpoint_loads_strict(golden, tmp_path):
     ckpt = tmp_path / "last_model.pt"
     torch.save({"model_state_dict": golden["state_dict"]}, ckpt)
     model = load_model(
-        str(ckpt), tiny_model_yaml(tmp_path / "m.yaml", share=False), "cpu", D
+        str(ckpt),
+        tiny_model_yaml(tmp_path / "m.yaml", share=False, qk_norm=False),
+        "cpu",
+        D,
     )
     assert hasattr(model.encoder, "flag_code")
     model.load_state_dict(golden["state_dict"], strict=True)

@@ -69,6 +69,7 @@ from CITNP.datasets.functions_generator import (
     UniformLinearFunctionGenerator,
 )
 from CITNP.datasets.motifs import MOTIF_CLASSES, motif_dags, validate_motif_probs
+from CITNP.datasets.scm_filter import SCMFilter, draw_filtered
 from CITNP.datasets.linear_gaussian_prior import (
     LinearGaussianPrior,
     is_legacy_key,
@@ -172,6 +173,43 @@ def _seed_all(key: tuple[int, ...]) -> None:
     np.random.seed(words[:4])  # 128-bit legacy seed
     torch.manual_seed((int(words[4]) << 32) | int(words[5]))  # 64-bit
     random.seed(int.from_bytes(words.tobytes(), "little"))
+
+
+# Config fields added after pre-simulated datasets were first written, with
+# the value that reproduces the earlier behaviour. A stored config.json without
+# one of these keys is read as having that value.
+CONFIG_FIELD_DEFAULTS: dict[str, Any] = {
+    "scm_filter": None,
+    "heldout_treatment_prob": 0.0,
+    "heldout_other_regimes": [2, 4],
+    "heldout_rows_per_regime": [10, 75],
+}
+
+
+def with_config_defaults(stored_config: dict) -> dict:
+    """A config dict from a stored config.json, with fields added since it
+    was written filled in with their earlier-behaviour values."""
+    return {**CONFIG_FIELD_DEFAULTS, **stored_config}
+
+
+HELDOUT_TREATMENT_FIELDS = (
+    "heldout_treatment_prob",
+    "heldout_other_regimes",
+    "heldout_rows_per_regime",
+)
+
+
+def config_mapping(cfg: "MixedRegimeConfig") -> dict:
+    """`dataclasses.asdict(cfg)` for writing to a file. The held-out-treatment
+    fields are left out when heldout_treatment_prob is 0, so a config that
+    does not use the option is written exactly as before the option existed
+    and code from before it can still read the file; `with_config_defaults`
+    restores them on reading."""
+    out = dataclasses.asdict(cfg)
+    if not cfg.heldout_treatment_prob:
+        for name in HELDOUT_TREATMENT_FIELDS:
+            out.pop(name)
+    return out
 
 
 def assert_disjoint_splits(*chunk_dirs: str) -> None:
@@ -315,6 +353,19 @@ class MixedRegimeConfig:
     # P(K = 0), i.e. observation-only contexts. None keeps the truncated
     # geometric over {0..k_cap}; otherwise K >= 1 follows its shape.
     p_k0: float | None = None
+    # MEC-invariant rejection filter on the SCM parameters (linear_iw /
+    # linear_nig, normalise: false); keys of `scm_filter.SCMFilter`. None (the
+    # default) draws the parameters once, exactly as before.
+    scm_filter: dict[str, Any] | None = None
+    # Held-out-treatment tasks (grouped qry_mode only): with this probability
+    # a task's context has an observational regime and K ~ U{heldout_other_
+    # regimes} interventional regimes of U{heldout_rows_per_regime} rows each,
+    # none on its first question group's treatment T (`_heldout_treatment_
+    # design`). 0.0 (the default) makes no extra draw, so every existing
+    # config generates exactly the same tasks as before.
+    heldout_treatment_prob: float = 0.0
+    heldout_other_regimes: tuple[int, int] = (2, 4)
+    heldout_rows_per_regime: tuple[int, int] = (10, 75)
 
     def __post_init__(self):
         """Validate the config and normalise types after JSON/YAML loading."""
@@ -391,6 +442,18 @@ class MixedRegimeConfig:
         if is_linear_gaussian(self.function_generator):
             # Raises for an invalid combination (e.g. linear_iw with weight_scale != 1).
             LinearGaussianPrior.from_config(self)
+        if self.scm_filter is not None:
+            if self.function_generator not in ("linear_iw", "linear_nig"):
+                raise ValueError(
+                    "scm_filter is only supported for linear_iw and linear_nig"
+                )
+            if self.normalise:
+                raise ValueError(
+                    "scm_filter needs normalise: false (the filter tests the "
+                    "raw-scale SCM, which reference standardisation changes)"
+                )
+            # Canonical form, so equal settings compare and hash equal.
+            self.scm_filter = SCMFilter.from_mapping(self.scm_filter).to_mapping()
         if self.p_k0 is not None:
             self.p_k0 = float(self.p_k0)
             if not 0.0 <= self.p_k0 < 1.0:
@@ -434,6 +497,53 @@ class MixedRegimeConfig:
         self.qry_groups = [int(g) for g in self.qry_groups]
         if self.qry_mode == "grouped":
             self._validate_grouped()
+        self._validate_heldout_treatment()
+
+    def _validate_heldout_treatment(self) -> None:
+        """Checks of the held-out-treatment fields."""
+        self.heldout_treatment_prob = float(self.heldout_treatment_prob)
+        self.heldout_other_regimes = tuple(  # type: ignore[assignment]
+            int(k) for k in self.heldout_other_regimes
+        )
+        self.heldout_rows_per_regime = tuple(  # type: ignore[assignment]
+            int(n) for n in self.heldout_rows_per_regime
+        )
+        if (
+            len(self.heldout_other_regimes) != 2
+            or len(self.heldout_rows_per_regime) != 2
+        ):
+            raise ValueError(
+                "heldout_other_regimes and heldout_rows_per_regime are (lo, hi)"
+            )
+        if not 0.0 <= self.heldout_treatment_prob < 1.0:
+            raise ValueError("heldout_treatment_prob must be in [0, 1)")
+        if self.heldout_treatment_prob == 0.0:
+            return
+        if self.qry_mode != "grouped":
+            raise ValueError("heldout_treatment_prob > 0 needs qry_mode: grouped")
+        k_lo, k_hi = self.heldout_other_regimes
+        n_lo, n_hi = self.heldout_rows_per_regime
+        if not 1 <= k_lo <= k_hi:
+            raise ValueError(
+                "heldout_other_regimes must be (lo, hi), 1 <= lo <= hi"
+            )
+        if not 1 <= n_lo <= n_hi:
+            raise ValueError(
+                "heldout_rows_per_regime must be (lo, hi), 1 <= lo <= hi"
+            )
+        if k_lo > min(self.k_max, min(self.num_variables) - 1):
+            raise ValueError(
+                f"heldout_other_regimes[0]={k_lo} must be <= min(k_max, "
+                f"min(num_variables) - 1): the regimes are on distinct nodes "
+                "other than the treatment"
+            )
+        smallest = k_lo * n_lo + self.n_obs_min + 1
+        if self.n_ctx_range[0] < smallest:
+            raise ValueError(
+                f"n_ctx_range[0]={self.n_ctx_range[0]} must be >= "
+                f"heldout_other_regimes[0] * heldout_rows_per_regime[0] + "
+                f"n_obs_min + 1 = {smallest}"
+            )
 
     def _validate_grouped(self) -> None:
         """Checks that only apply in grouped query mode."""
@@ -510,6 +620,9 @@ class Design:
     # Optional fixed do-value per context regime (None = draw from do_dist as
     # usual). Used by diagnostics such as plot_obs_vs_int; default off.
     regime_do_values: list[float | None] | None = None
+    # Held-out-treatment design only (`_heldout_treatment_design`): the first
+    # group's treatment, which no context regime intervenes on. None otherwise.
+    heldout_treatment: int | None = None
 
     def __post_init__(self):
         """Cast to plain python ints/tuples and check sizes and target ranges."""
@@ -888,6 +1001,15 @@ def sample_design(
     Design
         In unpermuted variable indices.
     """
+    if cfg.heldout_treatment_prob > 0:
+        # Only configs that ask for held-out-treatment tasks make this draw.
+        if num_regimes is not None:
+            raise ValueError(
+                "heldout_treatment_prob > 0 is not supported with a fixed "
+                "number of regimes per batch (same_numregimes_per_batch)"
+            )
+        if np.random.rand() < cfg.heldout_treatment_prob:
+            return _heldout_treatment_design(cfg, D, n_ctx, n_groups)
     has_obs, K = _draw_regime_counts(cfg, D, num_regimes)
 
     # K distinct single-node targets; the observational regime (if any) is first.
@@ -954,6 +1076,111 @@ def sample_design(
         do_dist=do_dist,
         qry_targets=qry_targets,
         alpha=alpha,
+    )
+
+
+def _heldout_treatment_design(
+    cfg: MixedRegimeConfig,
+    D: int,
+    n_ctx: int | None,
+    n_groups: int | None,
+) -> Design:
+    """A grouped-mode design whose first question group's treatment T has no
+    context rows (the situation of active learning when T cannot be
+    intervened on). Only used when cfg.heldout_treatment_prob > 0; it does not
+    share code with the usual design, so the usual design cannot change.
+
+    - n_ctx: as in `sample_design` (drawn from n_ctx_range when None);
+    - T uniform over the D nodes;
+    - K ~ U over the values of heldout_other_regimes, capped at
+      min(k_max, D - 1), that fit (K * rows_lo <= n_ctx - n_obs_min - 1);
+      K distinct targets uniform over the other nodes;
+    - rows per regime U{heldout_rows_per_regime}, drawn one after another with
+      the upper bound lowered when needed so the regimes leave at least
+      n_obs_min + 1 observational rows (when n_ctx allows K regimes of the
+      largest size, the sizes are independent uniforms);
+    - an observational regime with the remaining rows (at least
+      n_obs_min + 1), so the context has exactly n_ctx rows;
+    - do-values from the same distribution as `sample_design`;
+    - question groups: G from qry_groups (or n_groups), group 0 asks about T
+      ("unseen"), groups 1..G-1 by the usual seen/unseen rule (qry_type_probs)
+      among the remaining nodes.
+    """
+    if n_ctx is None:
+        lo, hi = cfg.n_ctx_range
+        n_ctx = int(np.random.randint(lo, hi + 1))
+    n_ctx = int(n_ctx)
+    budget = n_ctx - cfg.n_obs_min - 1  # rows the interventional regimes may take
+    k_lo, k_hi = cfg.heldout_other_regimes
+    n_lo, n_hi = cfg.heldout_rows_per_regime
+    k_hi = min(k_hi, cfg.k_max, D - 1)
+    ks = [k for k in range(k_lo, k_hi + 1) if k * n_lo <= budget]
+    if not ks:
+        raise ValueError(
+            f"n_ctx={n_ctx} leaves no room for {k_lo} held-out-treatment "
+            f"regimes of {n_lo} rows and {cfg.n_obs_min + 1} observational rows"
+        )
+    K = int(np.random.choice(ks))
+    T = int(np.random.randint(D))
+    others = [j for j in range(D) if j != T]
+    targets = [int(j) for j in np.random.choice(others, size=K, replace=False)]
+    sizes: list[int] = []
+    for i in range(K):
+        # leave n_lo rows for each regime still to come
+        room = budget - sum(sizes) - (K - i - 1) * n_lo
+        sizes.append(int(np.random.randint(n_lo, min(n_hi, room) + 1)))
+    regime_targets: list[tuple[int, ...]] = [()] + [(j,) for j in targets]
+    regime_sizes = [n_ctx - sum(sizes)] + sizes
+
+    if np.random.rand() < cfg.p_wide_do:
+        do_dist = {
+            "kind": "uniform",
+            "width": float(np.random.uniform(*cfg.wide_do_range)),
+        }
+    else:
+        do_dist = {
+            "kind": "normal",
+            "scale": float(np.random.uniform(*cfg.do_scale_range)),
+        }
+
+    G = int(np.random.choice(cfg.qry_groups)) if n_groups is None else n_groups
+    if G < 1 or G > D or cfg.n_qry % G != 0:
+        raise ValueError(
+            f"n_groups={G} must be in [1, D={D}] and divide n_qry={cfg.n_qry}"
+        )
+    w = np.array(cfg.qry_type_probs[:2], dtype=np.float64)
+    w = w / w.sum()
+    pools = {
+        "seen": sorted(targets),
+        "unseen": [j for j in others if j not in targets],
+    }
+    used = {T}
+    treatments, types = [T], ["unseen"]
+    for _ in range(G - 1):
+        kind = ("seen", "unseen")[int(np.random.choice(2, p=w))]
+        pool = [j for j in pools[kind] if j not in used]
+        if not pool:
+            # This type is exhausted; use the other one.
+            kind = "unseen" if kind == "seen" else "seen"
+            pool = [j for j in pools[kind] if j not in used]
+        if not pool:
+            raise ValueError(f"No treatment left for {G} groups with D={D}")
+        t = int(np.random.choice(pool))
+        used.add(t)
+        treatments.append(t)
+        types.append(kind)
+    rows_per_group = cfg.n_qry // G
+    return Design(
+        num_variables=D,
+        regime_targets=regime_targets,
+        regime_sizes=regime_sizes,
+        do_dist=do_dist,
+        qry_targets=[(t,) for t in treatments for _ in range(rows_per_group)],
+        alpha=None,
+        n_groups=G,
+        group_treatments=treatments,
+        group_types=types,
+        heldout_treatment=T,
     )
 
 
@@ -1209,6 +1436,20 @@ def _generate_once(
         # weight_mean != 0, so default configs keep the same random numbers.
         for f in fdict.values():
             f.weight_mean = cfg.weight_mean
+    if cfg.scm_filter is not None:
+        # Redraw (B, s2) for this graph until the SCM passes the MEC-invariant
+        # filter, then fix them on the mechanisms; rows are simulated only for
+        # the accepted draw. Off by default, so other configs keep their
+        # random stream.
+        drawn = draw_filtered(
+            graph, prior, SCMFilter.from_mapping(cfg.scm_filter)
+        )
+        for j, f in fdict.items():
+            pa = np.flatnonzero(graph[:, j])  # ascending, as X[:, pa] below
+            f.set_parameters(
+                drawn["s2"][j], drawn["B"][pa, j], drawn["sign"][pa, j]
+            )
+        meta["scm_filter"] = {"draws": drawn["draws"], "capped": drawn["capped"]}
 
     # Row layout: [ref | ctx regime 0 | ... | ctx regime R-1 | qry]
     n_ref = cfg.n_ref
@@ -1481,6 +1722,10 @@ def generate_task(
             ),
         }
     )
+    if des.heldout_treatment is not None:
+        # Held-out-treatment tasks only (heldout_treatment_prob > 0): the
+        # permuted index of the treatment without context rows.
+        meta["heldout_treatment"] = int(inv[des.heldout_treatment])
     task = Task(
         ctx_x=ctx_x.astype(np.float32),
         ctx_int=ctx_int.astype(bool),

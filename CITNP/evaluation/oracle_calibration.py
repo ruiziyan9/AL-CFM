@@ -31,12 +31,12 @@ import pandas as pd
 from scipy.special import logsumexp
 from scipy.stats import norm
 
-from CITNP.datasets.linear_gaussian_prior import LinearGaussianPrior
 from CITNP.evaluation.oracle import LinGaussOracle, all_dags, mec_key
 from CITNP.evaluation.tasks import (
     BUCKETS,
     empirical_graph_prior,
     n_int_bucket,
+    oracle_prior,
     require_exact_oracle,
 )
 
@@ -113,7 +113,7 @@ def calibrate(
     from CITNP.prior_diagnostics.stats import question_class
 
     require_exact_oracle(cfg)
-    prior = LinearGaussianPrior.from_config(cfg)
+    prior = oracle_prior(cfg)
     if log_graph_prior is None:
         log_graph_prior = empirical_graph_prior(cfg, num_nodes=D)
     dags = all_dags(D)

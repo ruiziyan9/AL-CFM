@@ -45,9 +45,9 @@ def load_model(
     model = build_model(model_config, device, num_nodes)
     state = torch.load(ckpt, map_location="cpu")
     state_dict = state.get("model_state_dict", state)
-    _check_separate_flag_network(
-        model, state_dict, load_config_mapping(model_config), model_config
-    )
+    settings = load_config_mapping(model_config)
+    _check_separate_flag_network(model, state_dict, settings, model_config)
+    _check_legacy_qk_norm(model, state_dict, settings, model_config)
     model.load_state_dict(state_dict)
     return model.to(device).eval()
 
@@ -89,7 +89,8 @@ def build_model(
         num_nodes=num_nodes,
         sample_attn_mode=m["sample_attn_mode"],
         linear_attention=m.get("linear_attention", False),
-        mean_loss_across_samples=False,
+        qk_norm=bool(m.get("qk_norm", True)),
+        mean_loss_across_samples=bool(m.get("mean_loss_across_samples", True)),
         device=device,
         dtype="float32",
         num_mixture_components=m["num_mixture_components"],
@@ -132,6 +133,31 @@ def _check_separate_flag_network(
             "which now defaults to true (shared). This run was saved before "
             "the key existed: add `share_intervention_encoder: false` to its "
             "resolved_model_config.yaml (or to the model config passed here)."
+        )
+
+
+def _check_legacy_qk_norm(
+    model: torch.nn.Module, state_dict: dict, settings: dict, model_config: str
+) -> None:
+    """Raise a ValueError for a checkpoint saved before `qk_norm` existed
+    (no `*.q_norm.weight` / `*.k_norm.weight` tensors) whose model config does
+    not set `qk_norm`, which now defaults to True."""
+    if "qk_norm" in settings:
+        return
+    ckpt_has_qk = any(
+        k.endswith(("q_norm.weight", "k_norm.weight")) for k in state_dict
+    )
+    model_has_qk = any(
+        k.endswith(("q_norm.weight", "k_norm.weight"))
+        for k in model.state_dict()
+    )
+    if model_has_qk and not ckpt_has_qk:
+        raise ValueError(
+            "The checkpoint has no QK-Norm parameters (*.q_norm.weight / "
+            f"*.k_norm.weight), but {model_config} does not set qk_norm, "
+            "which now defaults to true. This run was saved before qk_norm "
+            "existed: add `qk_norm: false` to its resolved_model_config.yaml "
+            "(or to the model config passed here)."
         )
 
 

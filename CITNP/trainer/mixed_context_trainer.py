@@ -233,11 +233,26 @@ class MixedContextTrainer(CausalInferenceTrainer):
     with iterations_per_epoch, or MixedRegimeChunkDataset).
     """
 
-    def __init__(self, *args, seed: int = 0, **kwargs):
+    def __init__(self, *args, seed: int = 0, amp_bf16: bool = False, **kwargs):
         self.seed = seed
+        self.amp_bf16 = bool(amp_bf16)
         # True while preparing validation / test batches (deterministic Y).
         self._eval_batches = False
         super().__init__(*args, **kwargs)
+        if self.amp_bf16 and self.train_dtype != th.float32:
+            raise ValueError(
+                f"amp_bf16 requires train_dtype=float32 (FP32 master weights), "
+                f"got {self.train_dtype}"
+            )
+        if (
+            self.amp_bf16
+            and self.device.type == "cuda"
+            and not th.cuda.is_bf16_supported()
+        ):
+            raise RuntimeError(
+                "amp_bf16 requested on a CUDA device without bfloat16 support; "
+                "pass --amp_bf16 false"
+            )
 
     def initialise_loaders(self):
         def loader(ds):
@@ -273,22 +288,30 @@ class MixedContextTrainer(CausalInferenceTrainer):
     def _forward_pass(
         self, batch: Dict[str, Any], test: Optional[bool] = False
     ) -> Dict[str, Any]:
-        model_output = self.model(
-            context_data=batch["context"],
-            target_data=batch["target"],
-            intervention_index=batch["intervention_index"],
-            outcome_index=batch["outcome_index"],
-            context_int_mask=batch["context_int_mask"],
-            context_scale=batch["context_scale"],
-        )
+        use_amp = self.amp_bf16 and not self._eval_batches
+        with th.amp.autocast(
+            device_type=self.device.type,
+            dtype=th.bfloat16,
+            enabled=use_amp,
+        ):
+            model_output = self.model(
+                context_data=batch["context"],
+                target_data=batch["target"],
+                intervention_index=batch["intervention_index"],
+                outcome_index=batch["outcome_index"],
+                context_int_mask=batch["context_int_mask"],
+                context_scale=batch["context_scale"],
+            )
         # Every group has Nq_g rows, so the mean over the B * G elements is
-        # the per-task average.
-        loss = self.model.calculate_loss(
-            model_output=model_output,
-            target=batch["target"],
-            outcome_index=batch["outcome_index"],
-            test=test,
-        )
+        # the per-task average. Always compute the loss outside autocast
+        # (FP64 Cholesky for joint, FP32 for marginal).
+        with th.amp.autocast(device_type=self.device.type, enabled=False):
+            loss = self.model.calculate_loss(
+                model_output=model_output,
+                target=batch["target"],
+                outcome_index=batch["outcome_index"],
+                test=test,
+            )
         return {"loss": loss, "model_output": model_output}
 
     def train_step(self, batch: Dict[str, Any]) -> Dict[str, float]:
@@ -313,7 +336,10 @@ class MixedContextTrainer(CausalInferenceTrainer):
         if not math.isfinite(grad_norm):
             self.optimizer.zero_grad(set_to_none=True)
             return {"loss": loss.item(), "grad_norm": grad_norm, "skipped": 1.0}
-        if grad_norm > 1000 and getattr(self, "n_spikes_saved", 0) < 5:
+        spike_threshold = (
+            50.0 if getattr(self.model, "mean_loss_across_samples", False) else 1000.0
+        )
+        if grad_norm > spike_threshold and getattr(self, "n_spikes_saved", 0) < 5:
             self.n_spikes_saved = getattr(self, "n_spikes_saved", 0) + 1
             path = (
                 Path(self.loggingconfig.save_dir)

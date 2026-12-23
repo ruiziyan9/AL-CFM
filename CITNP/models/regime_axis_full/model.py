@@ -68,6 +68,7 @@ class _RegimeAxisFullMixin(MarginalPredictionHeadMixin):
             num_blocks=getattr(config, "reg_axis_num_blocks", None),
             target_flag=getattr(config, "reg_axis_target_flag", "injected"),
             count_feature=getattr(config, "reg_axis_count_feature", True),
+            qk_norm=self.qk_norm,
         )
 
     def forward(  # type: ignore[override]  # mixed-context signature

@@ -38,6 +38,7 @@ class BaseCausalInference(nn.Module, ABC):
         self.num_nodes = config.num_nodes
         self.sample_attn_mode = config.sample_attn_mode
         self.linear_attention = config.linear_attention
+        self.qk_norm = bool(getattr(config, "qk_norm", False))
         self.mean_loss_across_samples = config.mean_loss_across_samples
         self.device = torch.device(config.device)
         try:
@@ -57,6 +58,7 @@ class BaseCausalInference(nn.Module, ABC):
             dtype=self.dtype,
             sample_attn_mode=self.sample_attn_mode,
             linear_attention=self.linear_attention,
+            qk_norm=self.qk_norm,
         )
 
     def _mask_target_data(

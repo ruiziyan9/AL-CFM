@@ -174,6 +174,11 @@ if [ -n "$DATASET_CONFIG" ]; then
 presimulated_train_data=$TRAIN_DATA_FINGERPRINT"
   DATASET_ARGS=(--dataset_config "$DATASET_CONFIG" --data_root "$DATA_ROOT")
 fi
+if [ -n "$EXTRA_ARGS" ]; then
+  EXTRA_HASH=$(printf '%s' "$EXTRA_ARGS" | sha1sum | cut -c1-10)
+  WANT_HASHES="$WANT_HASHES
+extra_args=$EXTRA_HASH"
+fi
 
 # Resume decision: RESUME is "" or "--resume_full <ckpt>"; abort on mismatch.
 RESUME=""
@@ -219,7 +224,7 @@ TRAIN_CMD=(python -u -m CITNP.experiments.mixed_train
   --data_config "$DATA_CFG"
   --model_config "$MODEL_CFG"
   ${DATASET_ARGS[@]+"${DATASET_ARGS[@]}"}
-  --device cuda --dtype float32
+  --device cuda --dtype float32 --amp_bf16 true
   --batch_size 256 --iterations_per_epoch 200 --epochs "$EPOCHS"
   --learning_rate 5e-4 --lr_warmup_ratio 0.02 --lr_schedule cosine
   --save_checkpoint_every_n_steps 2500 --val_iterations 50 --test_iterations 50

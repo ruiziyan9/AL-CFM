@@ -1,0 +1,15 @@
+# oracle_d5_iw_a15_sc_filter.yaml with alpha0 = 0.75: the same graphs,
+# contexts, queries and MEC-invariant SCM filter, on the IW prior with
+# alpha0 0.75 (Sigma ~ IW(2 alpha0 + D - 1, I), per node
+# s2_j ~ IG(0.75 + |pa_j| / 2, 0.5), w_j | s2_j ~ N(0, s2_j I)).
+#
+# Lowering alpha0 alone moves mass to both tails: without the filter, 15% of
+# non-root nodes have R^2 < 0.1 and 10% are near-deterministic (R^2 > 0.95).
+# With the filter (al_diagnostics, 3000 SCMs, exact covariance): median R^2
+# 0.62, median node SNR 1.64 (0.48 for the current unfiltered alpha0 1.5),
+# R^2 < 0.1 for 3% of nodes, none above 0.95. About 190 parameter draws per
+# accepted SCM, fewer than at alpha0 1.5.
+#
+# The exact oracle does not model the filter: train with SKIP_ORACLE_BANK=1.
+extends: oracle_d5_iw_a15_sc_filter.yaml
+alpha0: 0.75

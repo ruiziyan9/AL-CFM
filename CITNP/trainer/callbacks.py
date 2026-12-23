@@ -1,3 +1,4 @@
+import uuid
 from dataclasses import asdict
 
 import torch as th
@@ -106,15 +107,17 @@ class WandbLoggingCallback(Callback):
         self._wandb_initialized = False
 
     def _initialize_wandb(self, trainer):
-    	if self.log_config.use_wandb and not self._wandb_initialized:
-
+        if self.log_config.use_wandb and not self._wandb_initialized:
             # Persist the W&B run ID alongside model checkpoints.
             run_id_file = self.log_config.save_dir / "wandb_run_id.txt"
 
             if run_id_file.exists():
                 run_id = run_id_file.read_text().strip()
             else:
-                run_id = wandb.util.generate_id()
+                # Any short lowercase alphanumeric string is a valid W&B run
+                # ID; wandb.util.generate_id no longer exists in newer wandb
+                # releases (0.30), so do not depend on it.
+                run_id = uuid.uuid4().hex[:12]
                 run_id_file.write_text(run_id)
 
             wandb.init(
@@ -154,6 +157,10 @@ class WandbLoggingCallback(Callback):
             log_data["train/learning_rate"] = trainer.optimizer.param_groups[0][
                 "lr"
             ]
+            if len(trainer.optimizer.param_groups) > 1:
+                for idx, group in enumerate(trainer.optimizer.param_groups):
+                    gname = group.get("name", f"group{idx}")
+                    log_data[f"train/lr_{gname}"] = group["lr"]
             wandb.log(log_data, step=trainer.global_step)
 
     def on_validation_end(self, trainer, validation_logs):
@@ -262,6 +269,8 @@ class LRSchedulerCallback(Callback):
             self.warmup_steps = int(
                 self.optim_config.lr_warmup_ratio * trainer.total_train_steps
             )
+        for param_group in trainer.optimizer.param_groups:
+            param_group.setdefault("initial_lr", float(param_group["lr"]))
         print(f"LR Warmup active for {self.warmup_steps} steps.")
 
     def on_batch_begin(self, trainer, batch_idx):
@@ -270,15 +279,14 @@ class LRSchedulerCallback(Callback):
             lr_scale = (
                 trainer.global_step + 1
             ) / self.warmup_steps  # Linear warmup
-            new_lr = self.base_lr * lr_scale
             for param_group in trainer.optimizer.param_groups:
-                param_group["lr"] = new_lr
+                param_group["lr"] = param_group["initial_lr"] * lr_scale
         elif self.warmup_steps > 0 and trainer.global_step == self.warmup_steps:
             # Ensure base LR is set after warmup if no scheduler is used
             # If a scheduler IS used, it will take over after warmup
             if not trainer.scheduler:
                 for param_group in trainer.optimizer.param_groups:
-                    param_group["lr"] = self.base_lr
+                    param_group["lr"] = param_group["initial_lr"]
             print(
                 f"Warmup complete. LR set to base/scheduler: {trainer.optimizer.param_groups[0]['lr']:.6f}"
             )

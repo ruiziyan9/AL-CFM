@@ -63,6 +63,7 @@ def model_config() -> CausalInfModelConfig:
         reg_axis_target_flag="injected",
         reg_axis_count_feature=True,
         share_intervention_encoder=True,  # read by layerwise only
+        qk_norm=False,  # golden fixture recorded before qk_norm existed
     )
 
 

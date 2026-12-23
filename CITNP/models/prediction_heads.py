@@ -224,6 +224,7 @@ class JointPredictionHeadMixin(_ModelMixinBase):
             ),
             nhead=self.nhead,
             dim_feedforward=self.dim_feedforward,
+            qk_norm=bool(getattr(config, "qk_norm", False)),
         )
         self.loss = JointMixtureGaussianLoss(
             mean_loss_across_samples=self.mean_loss_across_samples,

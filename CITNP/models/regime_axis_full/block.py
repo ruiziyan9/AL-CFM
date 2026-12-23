@@ -41,6 +41,7 @@ class RegimeAxisFullBlock(nn.Module):
         dim_feedforward: int,
         dropout: float,
         count_feature: bool,
+        qk_norm: bool = False,
     ):
         super().__init__()
         self.var_attn = MultiHeadSelfAttentionLayer(
@@ -52,6 +53,7 @@ class RegimeAxisFullBlock(nn.Module):
             norm_first=True,
             activation=nn.GELU(),
             linear=False,
+            qk_norm=qk_norm,
         )
         self.context_read = TwoStageRegimeAttentionLayer(
             d_model,
@@ -60,6 +62,7 @@ class RegimeAxisFullBlock(nn.Module):
             dropout,
             count_feature,
             own_marker=True,
+            qk_norm=qk_norm,
         )
         self.query_read = TwoStageRegimeAttentionLayer(
             d_model,
@@ -68,6 +71,7 @@ class RegimeAxisFullBlock(nn.Module):
             dropout,
             count_feature,
             own_marker=False,
+            qk_norm=qk_norm,
         )
 
     def variable_attention(self, hc: Tensor, hq: Tensor) -> tuple[Tensor, Tensor]:

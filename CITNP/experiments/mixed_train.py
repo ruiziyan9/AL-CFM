@@ -61,7 +61,6 @@ import os
 
 import torch
 import yaml  # type: ignore[import-untyped]
-from torch.optim import Adam
 
 from CITNP.datasets.create_mixed_regime_chunks import load_config
 from CITNP.datasets.dataset_config import (
@@ -78,6 +77,8 @@ from CITNP.datasets.mixed_regime_generator import (
     MixedRegimeConfig,
     MixedRegimeTaskDataset,
     assert_disjoint_splits,
+    config_mapping,
+    with_config_defaults,
 )
 
 from CITNP.models.mixed_context_model import (
@@ -116,7 +117,12 @@ from CITNP.trainer.mixed_context_trainer import MixedContextTrainer
 from CITNP.trainer.monitor_callbacks import OracleGapCallback, TrainStatsCallback
 from CITNP.utils.config_files import load_config_mapping
 from CITNP.utils.configs import CausalInfModelConfig
-from CITNP.utils.default_args import overwrite_debug_args, parse_default_args
+from CITNP.utils.default_args import (
+    _str_to_bool,
+    build_default_args_parser,
+    overwrite_debug_args,
+)
+from CITNP.utils.muon import OPTIMIZER_CHOICES, build_optimizer
 from CITNP.utils.utils import (
     _generate_experiment_name,
     convert_trainerdict_to_config,
@@ -126,31 +132,36 @@ from CITNP.utils.utils import (
 
 class CosineLRCallback(Callback):
     """Linear warmup over `warmup_ratio` of training, then cosine decay from
-    base_lr to min_lr_ratio * base_lr. Sets the LR before every step."""
+    each param group's `initial_lr` to `min_lr_ratio * initial_lr`. Sets the LR
+    before every step, preserving LR ratios across multi-group optimizers
+    (e.g. Muon + AdamW)."""
 
     def __init__(
         self, base_lr: float, warmup_ratio: float, min_lr_ratio: float = 0.02
     ):
         self.base_lr = base_lr
         self.warmup_ratio = warmup_ratio
+        self.min_lr_ratio = min_lr_ratio
         self.min_lr = min_lr_ratio * base_lr
 
     def on_train_begin(self, trainer):
         self.total = max(1, trainer.total_train_steps)
         self.warmup = int(self.warmup_ratio * self.total)
+        for g in trainer.optimizer.param_groups:
+            g.setdefault("initial_lr", float(g["lr"]))
         print(f"Cosine LR: {self.warmup} warmup steps, {self.total} total steps.")
 
     def on_batch_begin(self, trainer, batch_idx):
         s = trainer.global_step
-        if s < self.warmup:
-            lr = self.base_lr * (s + 1) / self.warmup
+        if self.warmup > 0 and s < self.warmup:
+            mult = (s + 1) / self.warmup
         else:
             frac = (s - self.warmup) / max(1, self.total - self.warmup)
-            lr = self.min_lr + 0.5 * (self.base_lr - self.min_lr) * (
-                1 + math.cos(math.pi * min(1.0, frac))
+            mult = self.min_lr_ratio + 0.5 * (1.0 - self.min_lr_ratio) * (
+                1.0 + math.cos(math.pi * min(1.0, frac))
             )
         for g in trainer.optimizer.param_groups:
-            g["lr"] = lr
+            g["lr"] = g["initial_lr"] * mult
 
 
 MODEL_KEYS = (
@@ -161,6 +172,7 @@ MODEL_KEYS = (
     "num_layers_encoder",
     "sample_attn_mode",
     "linear_attention",
+    "qk_norm",
     "mean_loss_across_samples",
     "num_mixture_components",
     "model_class",
@@ -191,6 +203,36 @@ def resolved_data_options(args: argparse.Namespace) -> dict:
     return {
         "same_numregimes_per_batch": bool(args.same_numregimes_per_batch),
     }
+
+
+def _parse_with_explicit(
+    parser: argparse.ArgumentParser,
+    argv: list[str],
+    *,
+    known_only: bool = False,
+) -> tuple[argparse.Namespace, list[str], set[str]]:
+    """Parse `argv` and return (namespace, remaining_argv, explicit_dests),
+    where `explicit_dests` are the argument destinations actually given on the
+    command line (even when the passed value equals the parser default)."""
+    if known_only:
+        ns, rest = parser.parse_known_args(argv)
+    else:
+        ns, rest = parser.parse_args(argv), []
+    saved = [(a, a.default) for a in parser._actions]
+    try:
+        for a, _ in saved:
+            if a.dest != "help":
+                a.default = argparse.SUPPRESS
+        explicit_ns = (
+            parser.parse_known_args(argv)[0]
+            if known_only
+            else parser.parse_args(argv)
+        )
+        explicit = set(vars(explicit_ns))
+    finally:
+        for a, d in saved:
+            a.default = d
+    return ns, rest, explicit
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -279,6 +321,46 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--lr_schedule", choices=["constant", "cosine"], default="constant"
     )
     extra.add_argument(
+        "--optimizer",
+        choices=list(OPTIMIZER_CHOICES),
+        default="adam",
+        help="optimiser: adam (default), adamw, or muon (Muon for hidden 2D "
+        "transformer weights + AdamW for embeddings/norms/biases/heads)",
+    )
+    extra.add_argument(
+        "--muon_lr",
+        type=float,
+        default=None,
+        help="muon only: learning rate of the Muon 2D weight group (default: "
+        "--learning_rate; the 0.2 * sqrt(max(rows, columns)) update scaling "
+        "matches AdamW's update RMS, so one learning rate fits both)",
+    )
+    extra.add_argument(
+        "--muon_momentum",
+        type=float,
+        default=0.95,
+        help="muon only: Nesterov momentum beta (default: 0.95)",
+    )
+    extra.add_argument(
+        "--weight_decay",
+        type=float,
+        default=None,
+        help="weight decay (default: 0.0 for adam, 0.01 for adamw / muon; "
+        "1D params, biases, norms and embeddings never get weight decay in "
+        "adamw / muon)",
+    )
+    extra.add_argument(
+        "--amp_bf16",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="train with bfloat16 autocast (true/false; bare flag means true) "
+        "while keeping FP32 master weights / optimiser states, FP32 head "
+        "outputs, FP64 joint loss and FP32 evaluation; unlocks FlashAttention "
+        "and BF16 Tensor Cores on Ampere/Hopper GPUs",
+    )
+    extra.add_argument(
         "--oracle_bank",
         default=None,
         help="pickle from `python -m CITNP.evaluation bank`; enables OracleGapCallback",
@@ -299,28 +381,27 @@ def parse_args(argv=None) -> argparse.Namespace:
         "optimiser, step 0, new schedule). To continue an interrupted run use "
         "--resume_full",
     )
-    argv = sys.argv[1:] if argv is None else argv
-    mixed, rest = extra.parse_known_args(argv)
-    # parse_default_args reads sys.argv itself.
-    old_argv = sys.argv
-    try:
-        sys.argv = [old_argv[0], *rest]
-        args = parse_default_args()
-    finally:
-        sys.argv = old_argv
+    argv = sys.argv[1:] if argv is None else list(argv)
+    mixed, rest, extra_explicit = _parse_with_explicit(
+        extra, argv, known_only=True
+    )
+    default_parser = build_default_args_parser()
+    args, _, default_explicit = _parse_with_explicit(default_parser, rest)
     for k, v in vars(mixed).items():
         setattr(args, k, v)
+    args._cli_explicit = extra_explicit | default_explicit
     return args
 
 
 def apply_model_config(args: argparse.Namespace) -> None:
-    """Copy the --model_config YAML onto args (YAML values override the
-    command line, as before), except that a selection key given in both
-    places must have the same value. The YAML is read with everything it
-    inherits through `extends` (CITNP/utils/config_files.py)."""
+    """Apply the --model_config YAML onto args with standard precedence:
+    explicit CLI flags > YAML > defaults, except that a selection key given in
+    both places with different values raises ValueError. The YAML is read with
+    everything it inherits through `extends` (CITNP/utils/config_files.py)."""
     if not args.model_config:
         return
     cfg = load_config_mapping(args.model_config)
+    cli_explicit: set[str] = set(getattr(args, "_cli_explicit", ()))
     for k, v in cfg.items():
         if k not in MODEL_KEYS:
             raise ValueError(f"Unknown model_config key {k!r}")
@@ -330,6 +411,8 @@ def apply_model_config(args: argparse.Namespace) -> None:
                 f"{k}={current!r} on the command line contradicts "
                 f"{k}={v!r} in {args.model_config}"
             )
+        if k in cli_explicit:
+            continue
         setattr(args, k, v)
 
 
@@ -355,9 +438,16 @@ def restore_full_state(trainer, path) -> None:
         )
     trainer.model.load_state_dict(state["model_state_dict"])  # strict
     # Optimiser state is cast to the parameters' device at load time, so move
-    # the model first.
+    # the model first. Preserve initial_lr across load_state_dict so older
+    # checkpoints (saved before initial_lr existed) keep their base LRs.
     trainer.model.to(trainer.device)
+    fallback_initial_lrs = [
+        float(g.get("initial_lr", g["lr"]))
+        for g in trainer.optimizer.param_groups
+    ]
     trainer.optimizer.load_state_dict(state["optimizer_state_dict"])
+    for g, base in zip(trainer.optimizer.param_groups, fallback_initial_lrs):
+        g.setdefault("initial_lr", base)
     if trainer.scheduler is not None and state.get("scheduler_state_dict"):
         trainer.scheduler.load_state_dict(state["scheduler_state_dict"])
     trainer.global_step = step
@@ -437,7 +527,7 @@ def check_presimulated_data(
             continue  # evaluation split not generated: falls back to streaming
         with open(stored_path) as f:
             stored = json.load(f)
-        if stored["config"] != expected_prior:
+        if with_config_defaults(stored["config"]) != expected_prior:
             raise ValueError(
                 f"{directory} was generated from a different prior than "
                 f"--data_config {args.data_config}"
@@ -564,6 +654,11 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
             for split in ("val", "test")
         )
 
+    # AMP requires FP32 master weights; default_args.py defaults --dtype to
+    # bfloat16, so promote to float32 unless the caller explicitly passed --dtype.
+    if args.amp_bf16 and "dtype" not in getattr(args, "_cli_explicit", ()):
+        args.dtype = "float32"
+
     model_cls, encoding = resolve_model_class(
         args.intervention_encoding, args.model_class, args.prediction_head
     )
@@ -586,6 +681,7 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
         num_nodes=max(data_cfg.num_variables),
         sample_attn_mode=args.sample_attn_mode,
         linear_attention=args.linear_attention,
+        qk_norm=args.qk_norm,
         mean_loss_across_samples=args.mean_loss_across_samples,
         device=args.device,
         dtype=args.dtype,
@@ -709,11 +805,63 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
     # and dataclass defaults have been applied.
     with open(model_save_dir / "resolved_data_config.yaml", "w") as f:
         yaml.safe_dump(
-            _json_round_trip(dataclasses.asdict(data_cfg)), f, sort_keys=False
+            _json_round_trip(config_mapping(data_cfg)), f, sort_keys=False
         )
 
     if args.dataset_config:
         record_presimulated_data(args, chunk_directories, model_save_dir)
+
+    if args.muon_lr is not None and args.optimizer != "muon":
+        raise ValueError("--muon_lr only applies when --optimizer muon")
+    if args.muon_lr is not None and not args.muon_lr > 0:
+        raise ValueError(f"--muon_lr must be > 0, got {args.muon_lr}")
+    if not 0.0 <= args.muon_momentum < 1.0:
+        raise ValueError(
+            f"--muon_momentum must be in [0, 1), got {args.muon_momentum}"
+        )
+    if args.weight_decay is not None and args.weight_decay < 0.0:
+        raise ValueError(f"--weight_decay must be >= 0, got {args.weight_decay}")
+    optimizer = build_optimizer(
+        model,
+        optimizer_name=args.optimizer,
+        learning_rate=args.learning_rate,
+        muon_lr=args.muon_lr,
+        muon_momentum=args.muon_momentum,
+        weight_decay=args.weight_decay,
+    )
+    resolved_optimizer = {
+        "optimizer": args.optimizer,
+        "learning_rate": float(args.learning_rate),
+        "lr_schedule": args.lr_schedule,
+        "lr_warmup_ratio": float(args.lr_warmup_ratio),
+        "amp_bf16": bool(args.amp_bf16),
+        "groups": [
+            {
+                "name": g.get("name", f"group{i}"),
+                "initial_lr": float(g["initial_lr"]),
+                "weight_decay": float(g.get("weight_decay", 0.0)),
+                **(
+                    {
+                        "use_muon": bool(g["use_muon"]),
+                        **(
+                            {
+                                "momentum": float(g["momentum"]),
+                                "ns_steps": int(g["ns_steps"]),
+                                "adjust_lr_fn": str(g["adjust_lr_fn"]),
+                            }
+                            if g["use_muon"]
+                            else {}
+                        ),
+                    }
+                    if "use_muon" in g
+                    else {}
+                ),
+            }
+            for i, g in enumerate(optimizer.param_groups)
+        ],
+    }
+    with open(model_save_dir / "resolved_optimizer_config.yaml", "w") as f:
+        yaml.safe_dump(resolved_optimizer, f, sort_keys=False)
 
     dataconfig, optimizerconfig, trainingconfig, loggingconfig = (
         convert_trainerdict_to_config(
@@ -734,7 +882,7 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
                 "eval_dtype": "float32",
                 "pin_memory": True,
                 "learning_rate": args.learning_rate,
-                "optimizer": Adam(model.parameters(), lr=args.learning_rate),
+                "optimizer": optimizer,
                 "gradient_clip_val": 1.0,
                 "device": args.device,
                 # Upstream's validation plots expect upstream tuple batches.
@@ -788,7 +936,13 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
         loggingconfig=loggingconfig,
         callbacks=callbacks,
         seed=args.seed,
+        amp_bf16=args.amp_bf16,
     )
+    if args.amp_bf16:
+        print(
+            "AMP: bfloat16 autocast enabled (FP32 master weights/optimiser, "
+            "FP32 head outputs, FP64 joint loss, FP32 eval)"
+        )
     if args.resume_full:
         restore_full_state(trainer, args.resume_full)
     return trainer, model_config
