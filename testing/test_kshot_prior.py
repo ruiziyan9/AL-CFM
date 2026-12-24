@@ -763,4 +763,5 @@ def test_large_d_error_points_to_the_model_only_mode():
             device="cpu",
             k_list=[0, 1],
             n_tasks=1,
+            max_oracle_nodes=4,
         )

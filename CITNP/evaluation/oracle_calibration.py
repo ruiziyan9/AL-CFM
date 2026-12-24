@@ -37,7 +37,9 @@ from CITNP.evaluation.tasks import (
     empirical_graph_prior,
     n_int_bucket,
     oracle_prior,
+    rao_blackwell_graph_prior,
     require_exact_oracle,
+    resolve_graph_prior_samples,
 )
 
 __all__ = ["calibrate", "plot_pit", "plot_reliability", "summarise"]
@@ -55,9 +57,11 @@ COLUMNS = [
 ]
 
 
-def _pit_and_logpdf(orc, T, Y, t, y, n_mc, seed):
+def _pit_and_logpdf(orc, T, Y, t, y, n_mc, seed, budget="per_dag"):
     """PIT and log density of y under the oracle's mixture p(Y | do(T = t))."""
-    log_w, slope, var = orc.predictive_components(T, Y, n_mc=n_mc, seed=seed)
+    log_w, slope, var = orc.predictive_components(
+        T, Y, n_mc=n_mc, seed=seed, budget=budget
+    )
     log_w = log_w - logsumexp(log_w)  # graphs below min_graph_prob are dropped
     var = np.maximum(var, 1e-12)
     mu = slope[None] * t[:, None]
@@ -115,7 +119,13 @@ def calibrate(
     require_exact_oracle(cfg)
     prior = oracle_prior(cfg)
     if log_graph_prior is None:
-        log_graph_prior = empirical_graph_prior(cfg, num_nodes=D)
+        if D >= 5:
+            log_graph_prior = rao_blackwell_graph_prior(
+                cfg, n=resolve_graph_prior_samples(D), num_nodes=D
+            )
+        else:
+            log_graph_prior = empirical_graph_prior(cfg, num_nodes=D)
+    oracle_budget = "total" if D >= 5 else "per_dag"
     dags = all_dags(D)
     mec_of = [mec_key(g) for g in dags]
     mec_ids = {k: i for i, k in enumerate(dict.fromkeys(mec_of))}
@@ -152,9 +162,13 @@ def calibrate(
                 if Y == T:
                     continue
                 y = qx[sel, Y]
-                pit, lp = _pit_and_logpdf(orc, T, Y, t, y, n_mc, seed=0)
+                pit, lp = _pit_and_logpdf(
+                    orc, T, Y, t, y, n_mc, seed=0, budget=oracle_budget
+                )
                 if compare_mc:
-                    _, lp2 = _pit_and_logpdf(orc, T, Y, t, y, 2 * n_mc, seed=1)
+                    _, lp2 = _pit_and_logpdf(
+                        orc, T, Y, t, y, 2 * n_mc, seed=1, budget=oracle_budget
+                    )
                     dnll.append(abs(float(lp.mean() - lp2.mean())))
                 qc = question_class(graph, T, Y)
                 for k in range(len(y)):

@@ -73,6 +73,7 @@ from CITNP.evaluation.tasks import (
     qname,
     query_type,
     random_confounder_scm,
+    rao_blackwell_graph_prior,
     require_exact_oracle,
     resolve_graph_prior_samples,
     scm_suite,
@@ -129,7 +130,9 @@ def _build_contexts(obs_x, obs_m, pools, k_list, perm_seed, designs=None):
     return out
 
 
-def _fit_oracle(x, m, data_cfg, graph_prior, D):
+def _fit_oracle(
+    x, m, data_cfg, graph_prior, D, *, allow_unfiltered: bool = False
+):
     """Fit the exact Bayesian oracle on one context.
 
     Args:
@@ -146,6 +149,10 @@ def _fit_oracle(x, m, data_cfg, graph_prior, D):
     D : int
         Number of variables.
 
+    allow_unfiltered : bool
+        Allow using the unfiltered conjugate prior as a reference baseline on
+        configs with `scm_filter`.
+
     Returns:
     ----------
     The fitted `LinGaussOracle`.
@@ -153,7 +160,7 @@ def _fit_oracle(x, m, data_cfg, graph_prior, D):
     return LinGaussOracle(
         D,
         log_graph_prior=graph_prior,
-        prior=oracle_prior(data_cfg),
+        prior=oracle_prior(data_cfg, allow_unfiltered=allow_unfiltered),
     ).fit(x, m)
 
 
@@ -683,9 +690,11 @@ def run_kshot_prior(
     n_mc: int = 2000,
     min_graph_prob: float = 1e-4,
     flag_ablation: bool = False,
-    max_oracle_nodes: int = 4,
+    max_oracle_nodes: int = 5,
     log_graph_prior: dict | None = None,
     graph_prior_samples: int | None = None,
+    graph_prior_cache: str | None = None,
+    allow_unfiltered_oracle: bool = False,
     oracle_budget: str = "total",
     with_oracle: bool = True,
     fixed_graph: np.ndarray | None = None,
@@ -860,11 +869,15 @@ def run_kshot_prior(
     # `prior_scm` reseeds them from the task's own key
     graph_prior = log_graph_prior if with_oracle else {}
     if graph_prior is None:
-        graph_prior = empirical_graph_prior(
-            data_cfg,
-            n=resolve_graph_prior_samples(D, graph_prior_samples),
-            num_nodes=D,
-        )
+        n_gp = resolve_graph_prior_samples(D, graph_prior_samples)
+        if D >= 5:
+            graph_prior = rao_blackwell_graph_prior(
+                data_cfg, n=n_gp, num_nodes=D, cache_path=graph_prior_cache
+            )
+        else:
+            graph_prior = empirical_graph_prior(
+                data_cfg, n=n_gp, num_nodes=D
+            )
     pairs = [(T, Y) for T in range(D) for Y in range(D) if T != Y]
     Ts = np.array([T for T, _ in pairs])
     Ys = np.array([Y for _, Y in pairs])
@@ -923,7 +936,10 @@ def run_kshot_prior(
         for c_i, (key, k, x, m, nodes) in enumerate(contexts):
             orc = None
             if with_oracle:
-                orc = _fit_oracle(x, m, data_cfg, graph_prior, D)
+                orc = _fit_oracle(
+                    x, m, data_cfg, graph_prior, D,
+                    allow_unfiltered=allow_unfiltered_oracle,
+                )
             mod, mod_nf = _predict_context(
                 predict, x, m, Ts, Ys, grid, flag_ablation
             )
@@ -1225,9 +1241,11 @@ def run_kshot_example(
     min_graph_prob: float = 1e-4,
     with_oracle: bool = True,
     data_cfg=None,
-    max_oracle_nodes: int = 4,
+    max_oracle_nodes: int = 5,
     log_graph_prior: dict | None = None,
     graph_prior_samples: int | None = None,
+    graph_prior_cache: str | None = None,
+    allow_unfiltered_oracle: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """One worked example: a single fixed model (`scm`, `graph`, `do_dist`) and
     one query X_Y | do(X_T = t), evaluated over `repetitions` fresh context
@@ -1341,11 +1359,18 @@ def run_kshot_example(
     if with_oracle:
         graph_prior = log_graph_prior
         if graph_prior is None:
-            graph_prior = empirical_graph_prior(
-                data_cfg,
-                n=resolve_graph_prior_samples(D, graph_prior_samples),
-                num_nodes=D,
-            )
+            n_gp = resolve_graph_prior_samples(D, graph_prior_samples)
+            if D >= 5:
+                graph_prior = rao_blackwell_graph_prior(
+                    data_cfg,
+                    n=n_gp,
+                    num_nodes=D,
+                    cache_path=graph_prior_cache,
+                )
+            else:
+                graph_prior = empirical_graph_prior(
+                    data_cfg, n=n_gp, num_nodes=D
+                )
 
     truth = scm.do_dist(T, Y)
     edges = format_graph_edges(graph)
@@ -1372,7 +1397,10 @@ def run_kshot_example(
         for c_i, (key, k, x, m, nodes) in enumerate(contexts):
             orc = None
             if with_oracle:
-                orc = _fit_oracle(x, m, data_cfg, graph_prior, D)
+                orc = _fit_oracle(
+                    x, m, data_cfg, graph_prior, D,
+                    allow_unfiltered=allow_unfiltered_oracle,
+                )
             mod, mod_nf = _predict_context(predict, x, m, Ts, Ys, grid, False)
             context_seed = [base_seed, rep, c_i, k]
             truth_rng = np.random.default_rng(

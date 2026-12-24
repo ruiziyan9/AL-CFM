@@ -341,8 +341,9 @@ bound. It writes `<out>.csv`, `<out>_by_t.csv` (one row per do-value) and
 `<out>_meta.json`; `plot-kshot-prior` merges parts and draws the figures.
 
 The exact oracle enumerates every graph, so it is limited to
-`--max_oracle_nodes` variables (default 4). `--no_oracle` evaluates the model
-alone, at any number of variables:
+`--max_oracle_nodes` variables (default 5, using vectorized parent-set
+likelihood indexing and a Rao-Blackwellized graph prior for D = 5).
+`--no_oracle` evaluates the model alone, at any number of variables:
 
 ```bash
 python -m CITNP.evaluation kshot-prior --no_oracle \

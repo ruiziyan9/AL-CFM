@@ -162,12 +162,18 @@ def _kshot_prior_parser(p: argparse.ArgumentParser) -> None:
                         "do-values are still drawn from the data config. "
                         "Needs exactly one D (--num_variables). The oracle "
                         "is then not a guaranteed lower bound")  # fmt: skip
-    p.add_argument("--max_oracle_nodes", type=int, default=4,
+    p.add_argument("--max_oracle_nodes", type=int, default=5,
                    help="largest D for exact DAG enumeration")  # fmt: skip
     p.add_argument("--graph_prior_samples", type=int, default=None,
                    help="graphs sampled for the oracle's graph prior "
-                        "(default: 20000 for D = 3, 500000 "
-                        "for D >= 4)")  # fmt: skip
+                        "(default: 20000 for D = 3, 500000 for D = 4, "
+                        "50000 Rao-Blackwellized for D = 5)")  # fmt: skip
+    p.add_argument("--graph_prior_cache", default=None,
+                   help="optional pickle cache path for D >= 5 "
+                        "Rao-Blackwellized graph prior")  # fmt: skip
+    p.add_argument("--allow_unfiltered_oracle", action="store_true",
+                   help="allow running the unfiltered conjugate oracle as a "
+                        "reference baseline on scm_filter data configs")  # fmt: skip
     p.add_argument("--oracle_budget", choices=["per_dag", "total"],
                    default="total",
                    help="oracle MC draws: n_mc in total (default) or n_mc "
@@ -239,11 +245,18 @@ def _kshot_example_parser(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no_oracle", action="store_true",
                    help="evaluate the model against the truth only (needed "
                         "above the oracle's variable limit)")  # fmt: skip
-    p.add_argument("--max_oracle_nodes", type=int, default=4,
+    p.add_argument("--max_oracle_nodes", type=int, default=5,
                    help="largest D for exact DAG enumeration")  # fmt: skip
     p.add_argument("--graph_prior_samples", type=int, default=None,
                    help="graphs sampled for the oracle's graph prior "
-                        "(default: 20000 for D = 3, 500000 for D >= 4)")  # fmt: skip
+                        "(default: 20000 for D = 3, 500000 for D = 4, "
+                        "50000 Rao-Blackwellized for D = 5)")  # fmt: skip
+    p.add_argument("--graph_prior_cache", default=None,
+                   help="optional pickle cache path for D >= 5 "
+                        "Rao-Blackwellized graph prior")  # fmt: skip
+    p.add_argument("--allow_unfiltered_oracle", action="store_true",
+                   help="allow running the unfiltered conjugate oracle as a "
+                        "reference baseline on scm_filter data configs")  # fmt: skip
     p.add_argument("--designs", default=None,
                    help="comma-separated design names for the figures, in "
                         "legend order, e.g. \"do(X3),random,observational\"; "
@@ -285,8 +298,25 @@ def _bank_parser(p: argparse.ArgumentParser) -> None:
     p.add_argument("--data_config", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--per_bucket", type=int, default=150)
+    p.add_argument(
+        "--num_variables",
+        type=int,
+        default=None,
+        help="D (default: max num_variables in --data_config)",
+    )
     p.add_argument("--n_mc", type=int, default=2000)
     p.add_argument("--seed", type=int, default=4242)
+    p.add_argument(
+        "--allow_unfiltered_oracle",
+        action="store_true",
+        help="allow running the unfiltered conjugate oracle as a reference "
+             "baseline on scm_filter data configs",
+    )
+    p.add_argument(
+        "--graph_prior_cache",
+        default=None,
+        help="optional pickle cache path for D >= 5 Rao-Blackwellized graph prior",
+    )
 
 
 def _calibrate_parser(p: argparse.ArgumentParser) -> None:
@@ -531,7 +561,10 @@ def _run_kshot_prior(
             n_t=a.n_t, n_y=a.n_y, n_mc=a.n_mc,
             min_graph_prob=a.min_graph_prob, flag_ablation=a.flag_ablation,
             max_oracle_nodes=a.max_oracle_nodes,
-            graph_prior_samples=n_graphs[D], oracle_budget=a.oracle_budget,
+            graph_prior_samples=n_graphs[D],
+            graph_prior_cache=a.graph_prior_cache,
+            allow_unfiltered_oracle=a.allow_unfiltered_oracle,
+            oracle_budget=a.oracle_budget,
             with_oracle=with_oracle, fixed_graph=fixed_graph,
             with_observational_pool=with_observational_pool,
         )  # fmt: skip
@@ -840,6 +873,8 @@ def _run_kshot_example(
         n_mc=a.n_mc, min_graph_prob=a.min_graph_prob, with_oracle=with_oracle,
         data_cfg=data_cfg, max_oracle_nodes=a.max_oracle_nodes,
         graph_prior_samples=a.graph_prior_samples,
+        graph_prior_cache=a.graph_prior_cache,
+        allow_unfiltered_oracle=a.allow_unfiltered_oracle,
     )  # fmt: skip
     df.to_csv(a.out, index=False)
     df_t.to_csv(prefix + "_by_t.csv", index=False)
@@ -1022,7 +1057,13 @@ def _run_bank(a: argparse.Namespace) -> None:
 
     cfg = load_config(a.data_config)
     items = build_bank(
-        cfg, per_bucket=a.per_bucket, base_seed=a.seed, n_mc=a.n_mc
+        cfg,
+        per_bucket=a.per_bucket,
+        D=a.num_variables,
+        base_seed=a.seed,
+        n_mc=a.n_mc,
+        allow_unfiltered_oracle=a.allow_unfiltered_oracle,
+        graph_prior_cache=a.graph_prior_cache,
     )
     with open(a.out, "wb") as f:
         pickle.dump(

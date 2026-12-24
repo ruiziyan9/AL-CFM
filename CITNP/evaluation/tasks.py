@@ -7,9 +7,12 @@ explicitly and draw in a fixed order, so results are reproducible.
 """
 
 import itertools
+import math
+import pickle
 import random
 import re
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -564,14 +567,118 @@ def empirical_graph_prior(
     return {k: np.log(v / n) for k, v in counts.items()}
 
 
+def _graph_prior_spec(cfg, num_nodes: int) -> dict:
+    """Canonical fingerprint of the graph-generating settings in `cfg` so a
+    cached graph prior is never silently reused across incompatible configs."""
+    deg = getattr(cfg, "graph_degrees", None)
+    if isinstance(deg, dict):
+        deg_spec = deg.get(num_nodes, deg.get(str(num_nodes)))
+    else:
+        deg_spec = deg
+    return {
+        "num_nodes": int(num_nodes),
+        "graph_type": list(getattr(cfg, "graph_type", [])),
+        "graph_type_probs": (
+            list(cfg.graph_type_probs)
+            if getattr(cfg, "graph_type_probs", None) is not None
+            else None
+        ),
+        "graph_degrees": (
+            list(deg_spec) if isinstance(deg_spec, (list, tuple)) else deg_spec
+        ),
+        "er_p": getattr(cfg, "er_p", None),
+        "sf_m": getattr(cfg, "sf_m", None),
+    }
+
+
+def rao_blackwell_graph_prior(
+    cfg,
+    n: int = 50000,
+    seed: int = 0,
+    num_nodes: int = 5,
+    cache_path: str | Path | None = None,
+) -> dict:
+    """Rao-Blackwellized graph prior over labelled DAGs on `num_nodes` nodes.
+
+    The training generator draws a graph via `sample_graph(cfg, num_nodes)`
+    and then applies a uniformly random node permutation. Averaging every
+    drawn graph over all `num_nodes!` node permutations is an exact unbiased
+    estimator with `num_nodes!`x effective sample size (e.g. 50,000 raw draws
+    = 6,000,000 effective labelled DAGs for D = 5), covering the 29,281 DAGs
+    in a couple of seconds.
+
+    MOTIF3 configs return the exact `motif_graph_prior` (no sampling).
+    When `cache_path` is provided, loads from it if present and its graph-prior
+    spec matches `(cfg, num_nodes, n, seed)`, otherwise computes and saves.
+    """
+    if list(cfg.graph_type) == ["MOTIF3"]:
+        return motif_graph_prior(cfg)
+    spec = _graph_prior_spec(cfg, num_nodes)
+    cache_file = Path(cache_path) if cache_path is not None else None
+    if cache_file is not None and cache_file.exists():
+        with open(cache_file, "rb") as f:
+            cached = pickle.load(f)
+        if isinstance(cached, dict) and "log_prior" in cached:
+            if (
+                cached.get("num_nodes") == num_nodes
+                and cached.get("n") == n
+                and cached.get("seed") == seed
+                and cached.get("graph_spec") == spec
+            ):
+                return cached["log_prior"]
+        elif isinstance(cached, dict):
+            return cached
+
+    from CITNP.datasets.mixed_regime_generator import sample_graph
+
+    np.random.seed(seed)
+    random.seed(seed)
+    raw_counts: dict[tuple[int, ...], int] = {}
+    for _ in range(n):
+        g, _ = sample_graph(cfg, num_nodes)
+        k = dag_key(g.astype(int))
+        raw_counts[k] = raw_counts.get(k, 0) + 1
+
+    perms = [list(p) for p in itertools.permutations(range(num_nodes))]
+    counts: dict[tuple[int, ...], int] = {}
+    for raw_key, cnt in raw_counts.items():
+        g = np.array(raw_key, dtype=int).reshape(num_nodes, num_nodes)
+        for p in perms:
+            gp = g[np.ix_(p, p)]
+            kp = dag_key(gp)
+            counts[kp] = counts.get(kp, 0) + cnt
+
+    log_total = math.log(n) + math.lgamma(num_nodes + 1)
+    log_prior = {k: float(math.log(v) - log_total) for k, v in counts.items()}
+    if cache_file is not None:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(cache_file, "wb") as f:
+            pickle.dump(
+                {
+                    "num_nodes": num_nodes,
+                    "n": n,
+                    "seed": seed,
+                    "graph_spec": spec,
+                    "log_prior": log_prior,
+                },
+                f,
+            )
+    return log_prior
+
+
 def resolve_graph_prior_samples(D: int, n: int | None = None) -> int:
-    """Graphs sampled by `empirical_graph_prior` for the kshot-prior oracle:
-    `n` if given, else 20000 for D <= 3 (all 25 DAGs are seen) and 500000
-    for D >= 4 (543 DAGs; 20000 can miss ~1% of the prior mass, and the
-    oracle gives unseen DAGs log prior -inf)."""
+    """Graphs sampled for the oracle's graph prior:
+    `n` if given, else 20000 for D <= 3 (`empirical_graph_prior`, all 25 DAGs
+    seen), 500000 for D == 4 (`empirical_graph_prior`, 543 DAGs), and 50000
+    for D >= 5 (`rao_blackwell_graph_prior`, 50,000 * 5! = 6,000,000 effective
+    labelled DAGs)."""
     if n is not None:
         return int(n)
-    return 20000 if D <= 3 else 500000
+    if D <= 3:
+        return 20000
+    if D == 4:
+        return 500000
+    return 50000
 
 
 # --------------------------------------------------------------------------- #
@@ -596,34 +703,70 @@ def require_exact_oracle(cfg) -> None:
         )
 
 
-def oracle_prior(cfg) -> LinearGaussianPrior:
+def oracle_prior(
+    cfg, *, allow_unfiltered: bool = False
+) -> LinearGaussianPrior:
     """Parameter prior of the exact oracle (`LinGaussOracle`) for data config
-    `cfg`. Raises for a config with `scm_filter`: the oracle's closed-form
-    posterior assumes the unfiltered conjugate prior, so it would no longer be
-    Bayes-optimal for the filtered training prior."""
-    if getattr(cfg, "scm_filter", None) is not None:
+    `cfg`.
+
+    Raises for a config with `scm_filter` unless `allow_unfiltered=True`: the
+    oracle's closed-form posterior assumes the unfiltered conjugate prior, so
+    on a filtered prior it serves as an unfiltered reference baseline rather
+    than a guaranteed Bayes-optimal lower bound."""
+    if not allow_unfiltered and getattr(cfg, "scm_filter", None) is not None:
         raise ValueError(
             "the exact oracle assumes the unfiltered prior; this data config "
             "has scm_filter, which the oracle does not model (skip the oracle: "
-            "SKIP_ORACLE_BANK=1, --no_oracle / with_oracle=False)"
+            "SKIP_ORACLE_BANK=1, --no_oracle / with_oracle=False; or pass "
+            "allow_unfiltered=True / --allow_unfiltered_oracle to use the "
+            "unfiltered oracle as a reference baseline)"
         )
     return LinearGaussianPrior.from_config(cfg)
 
 
 def build_bank(
-    cfg, per_bucket=150, D=3, base_seed=4242, n_mc=2000, max_tasks=100_000
+    cfg,
+    per_bucket: int = 150,
+    D: int | None = None,
+    base_seed: int = 4242,
+    n_mc: int = 2000,
+    max_tasks: int = 100_000,
+    *,
+    allow_unfiltered_oracle: bool = False,
+    graph_prior_cache: str | Path | None = None,
 ) -> list[dict]:
     """Return a list of question dicts; `per_bucket` questions (T) per bucket,
-    each expanded over all D - 1 outcomes Y != T."""
+    each expanded over all D - 1 outcomes Y != T.
+
+    When `D` is None, uses `max(cfg.num_variables)`. For `D >= 5`, uses the
+    Rao-Blackwellized graph prior (`rao_blackwell_graph_prior`) and `budget="total"`.
+    """
     from CITNP.datasets.mixed_regime_generator import (
         SOURCE_ADHOC,
         generate_task,
         make_key,
     )
 
+    if D is None:
+        D = max(int(d) for d in cfg.num_variables)
+    if D > 5:
+        raise ValueError(
+            f"build_bank exact oracle supports D <= 5, got D={D} "
+            "(skip the oracle bank with SKIP_ORACLE_BANK=1)"
+        )
     require_exact_oracle(cfg)
-    lg_prior = oracle_prior(cfg)
-    prior = empirical_graph_prior(cfg, num_nodes=D)
+    lg_prior = oracle_prior(cfg, allow_unfiltered=allow_unfiltered_oracle)
+    if D >= 5:
+        prior = rao_blackwell_graph_prior(
+            cfg,
+            n=resolve_graph_prior_samples(D),
+            num_nodes=D,
+            cache_path=graph_prior_cache,
+        )
+    else:
+        prior = empirical_graph_prior(cfg, num_nodes=D)
+    oracle_budget = "total" if D >= 5 else "per_dag"
+    orc = LinGaussOracle(D, log_graph_prior=prior, prior=lg_prior)
     counts = {b: 0 for b in BUCKETS}
     items = []
     t0 = time.time()
@@ -650,11 +793,8 @@ def build_bank(
         if not todo:
             continue
 
-        orc = LinGaussOracle(
-            D,
-            log_graph_prior=prior,
-            prior=lg_prior,
-        ).fit(ctx_x, ctx_int)
+        orc.fit(ctx_x, ctx_int)
+        cache: dict = {}
         K = int(task.meta["K"])
         has_obs = bool(task.meta["has_obs"])
         for T, b, n_T in todo:
@@ -672,7 +812,16 @@ def build_bank(
                         Y=Y,
                         t=t.astype(np.float32),
                         y=y.astype(np.float32),
-                        oracle_logp=orc.logpdf(T, Y, t, y, n_mc=n_mc, seed=i),
+                        oracle_logp=orc.logpdf(
+                            T,
+                            Y,
+                            t,
+                            y,
+                            n_mc=n_mc,
+                            seed=i,
+                            budget=oracle_budget,
+                            param_cache=cache,
+                        ),
                         n_int_T=n_T,
                         labels=[
                             "all",

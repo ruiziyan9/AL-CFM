@@ -112,9 +112,10 @@ def test_kshot_prior_no_oracle_five_variables(tmp_path, capsys):
         "--n_tasks", "2", "--k_list", "0,1", "--n_y", "16",
         "--device", "cpu", "--out", str(out),
     ]  # fmt: skip
-    # with the oracle, five variables are refused, naming the way out
+    # with the oracle above max_oracle_nodes, five variables are refused,
+    # naming the way out
     with pytest.raises(ValueError, match="--no_oracle"):
-        main(args)
+        main([*args, "--max_oracle_nodes", "4"])
     assert not out.exists()
 
     main([*args, "--no_oracle"])

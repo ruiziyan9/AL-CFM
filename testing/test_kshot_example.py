@@ -155,7 +155,8 @@ def test_large_d_with_oracle_points_to_model_only():
     model = example_d5()
     with pytest.raises(ValueError, match="with_oracle=False"):
         run_example(model, normal_predictor, T=2, Y=4,
-                    with_oracle=True, data_cfg=CFG_FIVE_VARIABLES)  # fmt: skip
+                    with_oracle=True, data_cfg=CFG_FIVE_VARIABLES,
+                    max_oracle_nodes=4)  # fmt: skip
 
 
 def test_bad_query_is_rejected():

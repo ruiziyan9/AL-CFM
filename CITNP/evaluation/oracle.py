@@ -29,6 +29,7 @@ numpy / scipy only; no torch.
 
 from __future__ import annotations
 
+import functools
 import itertools
 from dataclasses import dataclass
 
@@ -66,17 +67,116 @@ def is_acyclic(adj: np.ndarray) -> bool:
     return not np.any(np.diag(reach))
 
 
-def all_dags(d: int) -> list[np.ndarray]:
-    """All labelled DAGs on d nodes (25 for d = 3). adj[i, j] = 1 means i -> j."""
-    pairs = [(i, j) for i in range(d) for j in range(d) if i != j]
-    out = []
-    for bits in itertools.product([0, 1], repeat=len(pairs)):
-        adj = np.zeros((d, d), dtype=int)
-        for (i, j), b in zip(pairs, bits):
-            adj[i, j] = b
-        if is_acyclic(adj):
-            out.append(adj)
+def _enumerate_dags_fast(d: int) -> list[np.ndarray]:
+    """Enumerate all labelled DAGs on d nodes via reachability-pruned DFS over
+    unordered pairs (visits only acyclic graphs; 29,281 DAGs for d = 5 in
+    <0.1s). adj[i, j] = 1 means i -> j."""
+    pairs = [(i, j) for i in range(d) for j in range(i + 1, d)]
+    n_pairs = len(pairs)
+    adj = np.zeros((d, d), dtype=int)
+    init_reach = tuple(1 << i for i in range(d))
+    out: list[np.ndarray] = []
+
+    def dfs(idx: int, reach: tuple[int, ...]) -> None:
+        if idx == n_pairs:
+            g = adj.copy()
+            g.setflags(write=False)
+            out.append(g)
+            return
+        u, v = pairs[idx]
+        bit_u = 1 << u
+        bit_v = 1 << v
+        # 1. No edge between u and v
+        dfs(idx + 1, reach)
+        # 2. Directed edge u -> v (acyclic iff u is not reachable from v)
+        if not (reach[v] & bit_u):
+            rv = reach[v]
+            new_reach = tuple(r | rv if (r & bit_u) else r for r in reach)
+            adj[u, v] = 1
+            dfs(idx + 1, new_reach)
+            adj[u, v] = 0
+        # 3. Directed edge v -> u (acyclic iff v is not reachable from u)
+        if not (reach[u] & bit_v):
+            ru = reach[u]
+            new_reach = tuple(r | ru if (r & bit_v) else r for r in reach)
+            adj[v, u] = 1
+            dfs(idx + 1, new_reach)
+            adj[v, u] = 0
+
+    dfs(0, init_reach)
     return out
+
+
+@functools.lru_cache(maxsize=None)
+def _all_dags_cached(d: int) -> tuple[np.ndarray, ...]:
+    """Cached tuple of read-only [d, d] DAG adjacency matrices.
+
+    Preserves the exact legacy enumeration order for d <= 4 so existing RNG
+    streams and golden tests remain bit-for-bit identical; uses the fast
+    reachability-pruned enumerator for d >= 5.
+    """
+    if d <= 4:
+        pairs = [(i, j) for i in range(d) for j in range(d) if i != j]
+        out: list[np.ndarray] = []
+        for bits in itertools.product([0, 1], repeat=len(pairs)):
+            adj = np.zeros((d, d), dtype=int)
+            for (i, j), b in zip(pairs, bits):
+                adj[i, j] = b
+            if is_acyclic(adj):
+                adj.setflags(write=False)
+                out.append(adj)
+        return tuple(out)
+    return tuple(_enumerate_dags_fast(d))
+
+
+@functools.lru_cache(maxsize=None)
+def _dag_index(
+    d: int,
+) -> tuple[
+    tuple[np.ndarray, ...],
+    tuple[tuple[int, ...], ...],
+    tuple[tuple[int, tuple[int, ...]], ...],
+    tuple[np.ndarray, ...],
+    np.ndarray,
+]:
+    """Precomputed DAG table for d nodes, cached across oracle instances.
+
+    Returns (dags, dag_keys, unique_pairs, parents_arr, keys) where:
+    - dags: tuple of read-only [d, d] adjacency matrices;
+    - dag_keys: tuple of `dag_key(g)` in the same order as `dags`;
+    - unique_pairs: all distinct (node j, parent tuple) pairs across `dags`
+      (80 pairs for d = 5 vs 29,281 * 5 = 146,405 DAG-node slots);
+    - parents_arr: matching tuple of 1D int parent arrays;
+    - keys: read-only [n_dags, d] int32 matrix mapping (g_i, j) to its index
+      in `unique_pairs`.
+    """
+    dags = _all_dags_cached(d)
+    dag_keys = tuple(dag_key(g) for g in dags)
+    pair_to_idx: dict[tuple[int, tuple[int, ...]], int] = {}
+    unique_pairs: list[tuple[int, tuple[int, ...]]] = []
+    parents_arr: list[np.ndarray] = []
+    keys = np.empty((len(dags), d), dtype=np.int32)
+    for g_i, g in enumerate(dags):
+        for j in range(d):
+            pa = tuple(np.where(g[:, j])[0].tolist())
+            pair = (j, pa)
+            idx = pair_to_idx.get(pair)
+            if idx is None:
+                idx = len(unique_pairs)
+                pair_to_idx[pair] = idx
+                unique_pairs.append(pair)
+                pa_arr = np.array(pa, dtype=int)
+                pa_arr.setflags(write=False)
+                parents_arr.append(pa_arr)
+            keys[g_i, j] = idx
+    keys.setflags(write=False)
+    return dags, dag_keys, tuple(unique_pairs), tuple(parents_arr), keys
+
+
+def all_dags(d: int) -> list[np.ndarray]:
+    """All labelled DAGs on d nodes (25 for d = 3, 543 for d = 4, 29,281 for
+    d = 5). adj[i, j] = 1 means i -> j."""
+    return [g.copy() for g in _all_dags_cached(d)]
 
 
 def has_path(adj: np.ndarray, i: int, j: int) -> bool:
@@ -222,14 +322,151 @@ def node_posterior(
 
 
 # --------------------------------------------------------------------------- #
+# Shared NIG posterior sampling and interventional linear-Gaussian algebra
+# --------------------------------------------------------------------------- #
+class _NodePosteriorTable:
+    """Lazy view mapping DAG index g_i -> [NodePosterior for j in range(d)].
+
+    Avoids allocating a Python list of length n_dags * d inside `fit()` (for
+    d = 5, 29,281 * 5 entries) while remaining drop-in compatible with
+    `oracle.node_post[g_i]`.
+    """
+
+    def __init__(self, unique_posts: list[NodePosterior], keys: np.ndarray):
+        self._posts = unique_posts
+        self._keys = keys
+
+    def __len__(self) -> int:
+        return int(self._keys.shape[0])
+
+    def __getitem__(self, g_i: int) -> list[NodePosterior]:
+        return [self._posts[int(k)] for k in self._keys[g_i]]
+
+    def __iter__(self):
+        for g_i in range(len(self)):
+            yield self[g_i]
+
+
+def sample_node_posteriors(
+    posts: list[NodePosterior],
+    parents_list: list[np.ndarray],
+    n_mc: int,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Draw weight matrices B [n_mc, d, d] (B[:, i, j] weight i->j) and noise
+    variances s2 [n_mc, d] from conjugate per-node NIG posteriors."""
+    d = len(posts)
+    B = np.zeros((n_mc, d, d))
+    s2 = np.zeros((n_mc, d))
+    for j, (post, pa) in enumerate(zip(posts, parents_list)):
+        if post.comp_m is None:  # single NIG (roots: m_n is None)
+            b_n = post.b_n
+            m_n = None if post.m_n is None else post.m_n[None]
+        else:
+            # Signed-mean mixture: one component (sign pattern) per draw.
+            pk = np.exp(post.comp_logw)
+            k = rng.choice(len(pk), size=n_mc, p=pk / pk.sum())
+            b_n, m_n = post.comp_b[k], post.comp_m[k]  # [n_mc], [n_mc, p]
+        s2_j = 1.0 / rng.gamma(post.a_n, 1.0 / b_n, size=n_mc)  # IG(a_n, b_n)
+        s2[:, j] = s2_j
+        if not post.root:
+            L = np.linalg.cholesky(post.V_n)
+            z = rng.standard_normal((n_mc, len(pa)))
+            w = m_n + np.sqrt(s2_j)[:, None] * (z @ L.T)
+            B[:, pa, j] = w
+    return B, s2
+
+
+def _do_line_batch(
+    B: np.ndarray, s2: np.ndarray, T: int, Y: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Slope [m] and variance [m] of X_Y | do(X_T = t) for each parameter draw
+    (B [m, d, d], s2 [m, d]); the inputs are not modified."""
+    d = B.shape[-1]
+    B_do = B.copy()
+    B_do[:, :, T] = 0.0  # cut edges into T
+    s2_do = s2.copy()
+    s2_do[:, T] = 0.0  # T is fixed
+    # x = (I - B^T)^{-1} (e + t u_T)
+    A = np.linalg.inv(np.eye(d)[None] - np.transpose(B_do, (0, 2, 1)))
+    return A[:, Y, T], np.einsum("mk,mk->m", A[:, Y, :] ** 2, s2_do)
+
+
+def _do_joint_batch(
+    B: np.ndarray, s2: np.ndarray, T: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Slopes [m, d] and covariances [m, d, d] of X | do(X_T = t) for each
+    parameter draw (B [m, d, d], s2 [m, d]); the inputs are not modified.
+
+    Matches `LinearSCM.do_joint_dist(T)`: slopes[:, T] == 1 and row/column T
+    of each covariance matrix are zero.
+    """
+    d = B.shape[-1]
+    B_do = B.copy()
+    B_do[:, :, T] = 0.0
+    s2_do = s2.copy()
+    s2_do[:, T] = 0.0
+    A = np.linalg.inv(np.eye(d)[None] - np.transpose(B_do, (0, 2, 1)))
+    slopes = A[:, :, T].copy()
+    covs = np.einsum("mik,mk,mjk->mij", A, s2_do, A)
+    covs[:, T, :] = 0.0
+    covs[:, :, T] = 0.0
+    return slopes, covs
+
+
+def known_graph_posterior_components(
+    x: np.ndarray,
+    int_mask: np.ndarray,
+    adj: np.ndarray,
+    T: int,
+    Y: int | None = None,
+    *,
+    prior: LinearGaussianPrior | None = None,
+    eta: float = ETA,
+    weight_mean: float = 0.0,
+    n_mc: int = 2000,
+    seed: int = 0,
+):
+    """Exact conjugate NIG posterior predictive given a KNOWN DAG `adj`.
+
+    Returns:
+        - `(log_w [n_mc], slope [n_mc], var [n_mc])` if `Y is not None`
+          (marginal predictive for X_Y | do(X_T = t)), or
+        - `(log_w [n_mc], slopes [n_mc, d], covs [n_mc, d, d])` if `Y is None`
+          (joint predictive for X | do(X_T = t)).
+    """
+    prior = _resolve_prior(prior, eta, weight_mean)
+    adj_arr = np.asarray(adj)
+    d = adj_arr.shape[0]
+    parents_list = [np.where(adj_arr[:, j])[0] for j in range(d)]
+    posts = [
+        node_posterior(x, int_mask, j, pa, prior=prior)
+        for j, pa in enumerate(parents_list)
+    ]
+    rng = np.random.default_rng(seed)
+    B, s2 = sample_node_posteriors(posts, parents_list, n_mc, rng)
+    log_w = np.full(n_mc, -np.log(n_mc), dtype=np.float64)
+    if Y is None:
+        slopes, covs = _do_joint_batch(B, s2, T)
+        return log_w, slopes, covs
+    slope, var = _do_line_batch(B, s2, T, Y)
+    return log_w, slope, var
+
+
+# --------------------------------------------------------------------------- #
 # Oracle
 # --------------------------------------------------------------------------- #
 class LinGaussOracle:
     """Exact posterior over DAGs + MC posterior predictive for do-queries.
 
+    Uses cached DAG enumeration and vectorized parent-set likelihood indexing,
+    scaling cleanly to d = 5 (29,281 DAGs, 80 unique (node, parent_set) pairs).
+
     Args:
-        log_graph_prior: dict dag_key -> log prior. Use `empirical_graph_prior`
-            (matches the training generator) or None for uniform over DAGs.
+        log_graph_prior: dict dag_key -> log prior, 1D array aligned to
+            `all_dags(d)`, or None for uniform over DAGs. Use
+            `empirical_graph_prior` (d <= 4) or `rao_blackwell_graph_prior`
+            (d = 5) to match the training generator.
         eta: weight-prior scale; must equal the data config's weight_scale.
         weight_mean: signed weight-prior mean; must equal the data config's
             weight_mean (0 = the original zero-mean prior).
@@ -240,7 +477,7 @@ class LinGaussOracle:
     def __init__(
         self,
         d: int,
-        log_graph_prior: dict | None = None,
+        log_graph_prior: dict | np.ndarray | None = None,
         eta: float = ETA,
         weight_mean: float = 0.0,
         prior: LinearGaussianPrior | None = None,
@@ -249,37 +486,48 @@ class LinGaussOracle:
         self.prior = _resolve_prior(prior, eta, weight_mean)
         self.eta = self.prior.eta
         self.weight_mean = self.prior.weight_mean
-        self.dags = all_dags(d)
+        (
+            dags_cached,
+            dag_keys,
+            unique_pairs,
+            parents_arr,
+            keys,
+        ) = _dag_index(d)
+        self.dags = list(dags_cached)
+        self._dag_keys = dag_keys
+        self._unique_pairs = unique_pairs
+        self._parents_arr = parents_arr
+        self._keys = keys
         if log_graph_prior is None:
             lp = np.full(len(self.dags), -np.log(len(self.dags)))
+        elif isinstance(log_graph_prior, np.ndarray):
+            lp = np.asarray(log_graph_prior, dtype=np.float64)
+            if lp.shape != (len(self.dags),):
+                raise ValueError(
+                    f"log_graph_prior array has shape {lp.shape}, "
+                    f"expected ({len(self.dags)},)"
+                )
         else:
             lp = np.array(
-                [log_graph_prior.get(dag_key(g), -np.inf) for g in self.dags]
+                [log_graph_prior.get(k, -np.inf) for k in dag_keys],
+                dtype=np.float64,
+            )
+        if not np.isfinite(lp).any():
+            raise ValueError(
+                f"log_graph_prior assigns finite probability to no DAGs on d={d} nodes"
             )
         self.log_prior = lp
 
     def fit(self, x: np.ndarray, int_mask: np.ndarray):
         """x [n, d] raw (unnormalised) context, int_mask [n, d] bool."""
-        self.node_post = []
-        log_ml = np.zeros(len(self.dags))
-        cache: dict = {}
-        for g_i, g in enumerate(self.dags):
-            posts = []
-            for j in range(self.d):
-                pa = tuple(np.where(g[:, j])[0].tolist())
-                key = (j, pa)
-                if key not in cache:
-                    cache[key] = node_posterior(
-                        x,
-                        int_mask,
-                        j,
-                        np.array(pa, dtype=int),
-                        prior=self.prior,
-                    )
-                posts.append(cache[key])
-                log_ml[g_i] += cache[key].log_ml
-            self.node_post.append(posts)
-        lj = self.log_prior + log_ml
+        posts = [
+            node_posterior(x, int_mask, j, pa_arr, prior=self.prior)
+            for (j, _), pa_arr in zip(self._unique_pairs, self._parents_arr)
+        ]
+        lml = np.array([p.log_ml for p in posts], dtype=np.float64)
+        self._node_posts_unique = posts
+        self.node_post = _NodePosteriorTable(posts, self._keys)
+        lj = self.log_prior + lml[self._keys].sum(axis=1)
         self.log_post = lj - logsumexp(lj)
         return self
 
@@ -287,11 +535,33 @@ class LinGaussOracle:
     def graph_post(self) -> np.ndarray:
         return np.exp(self.log_post)
 
+    def prob_dag(self, adj: np.ndarray) -> float:
+        """Posterior probability P(G = adj | data)."""
+        key = dag_key((np.asarray(adj) != 0).astype(int))
+        try:
+            idx = self._dag_keys.index(key)
+        except ValueError:
+            return 0.0
+        return float(np.exp(self.log_post[idx]))
+
+    def prob_parents(self, node: int, parents) -> float:
+        """Posterior probability P(pa(node) == set(parents) | data)."""
+        pa = tuple(sorted(int(p) for p in parents))
+        pair = (int(node), pa)
+        try:
+            pair_idx = self._unique_pairs.index(pair)
+        except ValueError:
+            return 0.0
+        return float(self.graph_post[self._keys[:, int(node)] == pair_idx].sum())
+
     def prob_ancestor(self, i: int, j: int) -> float:
         """P(i is a causal ancestor of j | data)."""
+        post = self.graph_post
         return float(
             sum(
-                p for p, g in zip(self.graph_post, self.dags) if has_path(g, i, j)
+                p
+                for p, g in zip(post, self.dags)
+                if p > 0.0 and has_path(g, i, j)
             )
         )
 
@@ -302,27 +572,10 @@ class LinGaussOracle:
 
     def _sample_params(self, g_i: int, n_mc: int, rng):
         """Weight matrix B [n_mc, d, d] (B[:, i, j] weight i->j) and noise s2 [n_mc, d]."""
-        g = self.dags[g_i]
-        B = np.zeros((n_mc, self.d, self.d))
-        s2 = np.zeros((n_mc, self.d))
-        for j, post in enumerate(self.node_post[g_i]):
-            if post.comp_m is None:  # single NIG (roots: m_n is None)
-                b_n = post.b_n
-                m_n = None if post.m_n is None else post.m_n[None]
-            else:
-                # Signed-mean mixture: one component (sign pattern) per draw.
-                pk = np.exp(post.comp_logw)
-                k = rng.choice(len(pk), size=n_mc, p=pk / pk.sum())
-                b_n, m_n = post.comp_b[k], post.comp_m[k]  # [n_mc], [n_mc, p]
-            s2_j = 1.0 / rng.gamma(post.a_n, 1.0 / b_n, size=n_mc)  # IG(a_n, b_n)
-            s2[:, j] = s2_j
-            if not post.root:
-                pa = np.where(g[:, j])[0]
-                L = np.linalg.cholesky(post.V_n)
-                z = rng.standard_normal((n_mc, len(pa)))
-                w = m_n + np.sqrt(s2_j)[:, None] * (z @ L.T)
-                B[:, pa, j] = w
-        return B, s2
+        row = self._keys[g_i]
+        posts = [self._node_posts_unique[int(k)] for k in row]
+        parents_list = [self._parents_arr[int(k)] for k in row]
+        return sample_node_posteriors(posts, parents_list, n_mc, rng)
 
     def predictive_components(
         self,
@@ -364,12 +617,16 @@ class LinGaussOracle:
         if budget != "per_dag":
             raise ValueError(f"unknown budget {budget!r}")
         rng = np.random.default_rng(seed)
+        keep = np.flatnonzero(np.exp(self.log_post) >= min_graph_prob)
+        if len(keep) == 0:
+            # Fallback if posterior mass is spread across many DAGs below threshold
+            keep = np.array([int(np.argmax(self.log_post))])
         log_ws: list[np.ndarray] = []
         slopes: list[np.ndarray] = []
         vars_: list[np.ndarray] = []
-        for g_i, lp in enumerate(self.log_post):
-            if np.exp(lp) < min_graph_prob:
-                continue
+        for g_i in keep:
+            g_i = int(g_i)
+            lp = float(self.log_post[g_i])
             ck = (seed, n_mc, min_graph_prob, g_i)
             if param_cache is not None and ck in param_cache:
                 B, s2 = param_cache[ck]
@@ -390,13 +647,7 @@ class LinGaussOracle:
     def _do_line(self, B: np.ndarray, s2: np.ndarray, T: int, Y: int):
         """Slope [m] and variance [m] of X_Y | do(X_T = t) for each parameter
         draw (B [m, d, d], s2 [m, d]); the inputs are not modified."""
-        B = B.copy()
-        B[:, :, T] = 0.0  # cut edges into T
-        s2 = s2.copy()
-        s2[:, T] = 0.0  # T is fixed
-        # x = (I - B^T)^{-1} (e + t u_T)
-        A = np.linalg.inv(np.eye(self.d)[None] - np.transpose(B, (0, 2, 1)))
-        return A[:, Y, T], np.einsum("mk,mk->m", A[:, Y, :] ** 2, s2)
+        return _do_line_batch(B, s2, T, Y)
 
     def _draw_total(self, n_mc: int, min_graph_prob: float, seed: int):
         """Parameter draws of budget "total": [(g_i, B [n_g, d, d],
@@ -404,6 +655,9 @@ class LinGaussOracle:
         posterior renormalised over DAGs with posterior >= min_graph_prob)."""
         rng = np.random.default_rng(seed)
         keep = np.flatnonzero(np.exp(self.log_post) >= min_graph_prob)
+        if len(keep) == 0:
+            # Fallback if posterior mass is spread across many DAGs below threshold
+            keep = np.array([int(np.argmax(self.log_post))])
         lp = self.log_post[keep]
         p = np.exp(lp - logsumexp(lp))
         counts = rng.multinomial(n_mc, p / p.sum())
@@ -429,11 +683,69 @@ class LinGaussOracle:
         var = np.concatenate([v for _, v in lines])
         return np.full(len(slope), -np.log(n_mc)), slope, var
 
+    def joint_components(
+        self,
+        T: int,
+        n_mc: int = 2000,
+        min_graph_prob: float = 1e-6,
+        seed: int = 0,
+        param_cache: dict | None = None,
+        budget: str = "total",
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Joint interventional mixture representation of p(X | do(X_T = t), data):
+        returns (log_w [M], slopes [M, d], covs [M, d, d]) where each component
+        is N(slopes[m] * t, covs[m]) with slopes[:, T] == 1 and row/col T of
+        covs equal to 0.
+
+        Shares `param_cache` with `predictive_components` when `budget` matches.
+        """
+        if budget == "total":
+            ck = (seed, n_mc, min_graph_prob, "total")
+            if param_cache is not None and ck in param_cache:
+                draws = param_cache[ck]
+            else:
+                draws = self._draw_total(n_mc, min_graph_prob, seed)
+                if param_cache is not None:
+                    param_cache[ck] = draws
+            parts = [_do_joint_batch(B, s2, T) for _, B, s2 in draws]
+            slopes = np.concatenate([s for s, _ in parts], axis=0)
+            covs = np.concatenate([c for _, c in parts], axis=0)
+            return np.full(len(slopes), -np.log(n_mc)), slopes, covs
+        if budget != "per_dag":
+            raise ValueError(f"unknown budget {budget!r}")
+        rng = np.random.default_rng(seed)
+        keep = np.flatnonzero(np.exp(self.log_post) >= min_graph_prob)
+        if len(keep) == 0:
+            keep = np.array([int(np.argmax(self.log_post))])
+        log_ws: list[np.ndarray] = []
+        slopes_list: list[np.ndarray] = []
+        covs_list: list[np.ndarray] = []
+        for g_i in keep:
+            g_i = int(g_i)
+            lp = float(self.log_post[g_i])
+            ck = (seed, n_mc, min_graph_prob, g_i)
+            if param_cache is not None and ck in param_cache:
+                B, s2 = param_cache[ck]
+            else:
+                B, s2 = self._sample_params(g_i, n_mc, rng)
+                if param_cache is not None:
+                    param_cache[ck] = (B, s2)
+            sl, cv = _do_joint_batch(B, s2, T)
+            slopes_list.append(sl)
+            covs_list.append(cv)
+            log_ws.append(np.full(n_mc, lp - np.log(n_mc)))
+        return (
+            np.concatenate(log_ws),
+            np.concatenate(slopes_list, axis=0),
+            np.concatenate(covs_list, axis=0),
+        )
+
     def logpdf(
         self, T: int, Y: int, t: np.ndarray, y: np.ndarray, **kw
     ) -> np.ndarray:
         """log p(y_i | do(T = t_i), data) for paired arrays t, y."""
         log_w, slope, var = self.predictive_components(T, Y, **kw)
+        log_w = log_w - logsumexp(log_w)  # normalise if low-prob DAGs dropped
         var = np.maximum(var, 1e-12)
         mu = slope[None] * t[:, None]
         lp = -0.5 * (

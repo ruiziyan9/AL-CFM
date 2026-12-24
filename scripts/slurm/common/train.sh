@@ -17,7 +17,7 @@
 #   SEED            override train_config seed
 #   WANDB_ENABLED   1 (default) or 0 (--no_wandb)
 #   SAME_NUMREGIMES_PER_BATCH=1  pass --same_numregimes_per_batch
-#   SKIP_ORACLE_BANK=1  do not build or pass an oracle bank (needed for D > 4)
+#   SKIP_ORACLE_BANK=1  do not build or pass an oracle bank (needed for D > 5)
 #   BANK_ARGS       extra args for `CITNP.evaluation bank`
 #   FORCE_RESUME=1  allow resuming a legacy checkpoint without run_hashes
 #   EXTRA_ARGS      additional mixed_train.py flags (appended last)
