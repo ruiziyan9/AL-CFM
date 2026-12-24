@@ -5,6 +5,8 @@
 #   REPO       checkout of this repository  (default $SLURM_SUBMIT_DIR or $W/AL-CFM)
 #   OUT        logs, banks, results         (default $W/alcfm)
 #   DATA_ROOT  simulated datasets           (default $OUT/data)
+#   ENV_DIR    direct conda env prefix (avoids EL8/EL9 EasyBuild conda issues;
+#              auto-detected from common locations if unset)
 #   CONDA_ENV, MODULE                       (defaults mace_tnp, Miniforge3/24.11.3-0)
 #
 # Usage:
@@ -31,10 +33,35 @@ export ALCFM_DATA_ROOT=$DATA_ROOT
 
 mkdir -p "$OUT/logs"
 cd "$REPO"
-module purge
-module load "$MODULE"
-eval "$(conda shell.bash hook)"
-conda activate "$CONDA_ENV"
+
+# Prefer direct ENV_DIR activation (avoids EasyBuild EL8/EL9 Miniforge3 conda
+# wrapper mismatches across gpu_rtx8000 and gpu_a100_80gb nodes).
+if [ -z "${ENV_DIR:-}" ]; then
+  for _cand in \
+    "$HOME/.conda/envs/$CONDA_ENV" \
+    "$W/conda/envs/$CONDA_ENV" \
+    "$W/envs/$CONDA_ENV" \
+    "$W/miniforge3/envs/$CONDA_ENV" \
+    "$W/miniconda3/envs/$CONDA_ENV"; do
+    if [ -x "$_cand/bin/python" ]; then
+      ENV_DIR=$_cand
+      break
+    fi
+  done
+  unset _cand
+fi
+
+if [ -n "${ENV_DIR:-}" ] && [ -x "$ENV_DIR/bin/python" ]; then
+  export CONDA_PREFIX="$ENV_DIR"
+  export PATH="$ENV_DIR/bin:$PATH"
+  hash -r
+else
+  module purge
+  module load "$MODULE"
+  eval "$(conda shell.bash hook)"
+  conda activate "$CONDA_ENV"
+fi
+
 export PYTHONPATH="$REPO:${PYTHONPATH:-}"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1
 
