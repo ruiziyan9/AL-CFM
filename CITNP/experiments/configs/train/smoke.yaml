@@ -1,0 +1,17 @@
+# Fast CPU smoke-test training recipe.
+device: cpu
+dtype: float32
+amp_bf16: false
+batch_size: 4
+iterations_per_epoch: 2
+epochs: 1
+optimizer: adam
+learning_rate: 3.0e-4
+lr_warmup_ratio: 0.0
+lr_schedule: constant
+save_checkpoint_every_n_steps: 100
+val_iterations: 1
+test_iterations: 1
+num_workers: 0
+log_step: 1
+seed: 0

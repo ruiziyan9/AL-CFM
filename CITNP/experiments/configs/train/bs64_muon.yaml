@@ -1,0 +1,6 @@
+# Smaller-batch Muon + AdamW training recipe (extends default.yaml).
+extends: default.yaml
+batch_size: 64
+iterations_per_epoch: 400
+optimizer: muon
+learning_rate: 3.0e-4

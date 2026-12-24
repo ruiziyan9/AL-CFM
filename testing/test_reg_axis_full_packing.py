@@ -5,8 +5,8 @@ from pathlib import Path
 
 import torch
 
-from CITNP.models.regime_axis import group_regimes
-from CITNP.models.regime_axis_full import gather_keys, pack_regimes
+from CITNP.models.encoders.regime_axis import group_regimes
+from CITNP.models.encoders.regime_axis_full import gather_keys, pack_regimes
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_reg_axis_grouping import SPECS, build_mask

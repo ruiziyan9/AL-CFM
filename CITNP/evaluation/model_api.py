@@ -22,7 +22,6 @@ import torch
 
 from CITNP.trainer.mixed_context_trainer import _normalisation_stats
 from CITNP.utils.config_files import load_config_mapping
-from CITNP.utils.configs import CausalInfModelConfig
 from CITNP.utils.loss import joint_mixture_log_density
 from CITNP.utils.outputs import JointModelOutput
 
@@ -30,82 +29,81 @@ DEFAULT_MODEL_CLASS = "LayerwiseMixedContextMoGModel"
 
 
 def load_model(
-    ckpt: str, model_config: str, device: str, num_nodes: int = 3
+    ckpt: str,
+    model_config: str | None = None,
+    device: str = "cpu",
+    num_nodes: int | None = None,
 ) -> torch.nn.Module:
-    """Build the model described by the YAML `model_config` (with everything
-    it inherits through `extends`, CITNP/utils/config_files.py) for
-    `num_nodes` variables (`build_model`), load the weights in `ckpt` and
-    return it in eval mode.
+    """Build the model, load the weights in `ckpt` and return it in eval mode.
+
+    When `model_config` is given, the model is built from that YAML (with
+    everything it inherits through `extends`, CITNP/utils/config_files.py) for
+    `num_nodes` variables (default 3). When `model_config` is None, the
+    checkpoint must be self-describing (saved with embedded `model_config` and
+    optional `num_nodes`).
 
     A layer-wise run saved before share_intervention_encoder existed has a
     separate flag network but no entry in its resolved_model_config.yaml;
     loading it raises a ValueError that says to add
     `share_intervention_encoder: false` to that file.
     """
-    model = build_model(model_config, device, num_nodes)
     state = torch.load(ckpt, map_location="cpu")
-    state_dict = state.get("model_state_dict", state)
-    settings = load_config_mapping(model_config)
-    _check_separate_flag_network(model, state_dict, settings, model_config)
-    _check_legacy_qk_norm(model, state_dict, settings, model_config)
+    state_dict = state.get("model_state_dict", state) if isinstance(state, dict) else state
+    if model_config is None:
+        if not isinstance(state, dict) or "model_config" not in state:
+            raise ValueError(
+                f"{ckpt} has no embedded model_config; pass model_config "
+                "explicitly for checkpoints saved before self-describing "
+                "checkpoints were added."
+            )
+        settings = dict(state["model_config"])
+        resolved_nodes = (
+            int(state.get("num_nodes", 3)) if num_nodes is None else num_nodes
+        )
+        source_label = str(ckpt)
+    else:
+        settings = load_config_mapping(model_config)
+        resolved_nodes = 3 if num_nodes is None else num_nodes
+        source_label = str(model_config)
+    model = build_model_from_mapping(settings, device, resolved_nodes)
+    _check_separate_flag_network(model, state_dict, settings, source_label)
+    _check_legacy_qk_norm(model, state_dict, settings, source_label)
     model.load_state_dict(state_dict)
     return model.to(device).eval()
+
+
+def load_checkpoint(
+    ckpt: str,
+    device: str = "cpu",
+    *,
+    model_config: str | None = None,
+    num_nodes: int | None = None,
+) -> torch.nn.Module:
+    """Load a self-describing checkpoint (or supply `model_config` for legacy
+    checkpoints) and return the model in eval mode."""
+    return load_model(
+        ckpt, model_config=model_config, device=device, num_nodes=num_nodes
+    )
+
+
+def build_model_from_mapping(
+    m: dict, device: str, num_nodes: int = 3
+) -> torch.nn.Module:
+    """Build a randomly initialised model from a resolved model-config mapping
+    for `num_nodes` variables via `CITNP.models.registry`."""
+    from CITNP.models.registry import build_model_from_settings
+
+    return build_model_from_settings(m, device=device, num_nodes=num_nodes)
 
 
 def build_model(
     model_config: str, device: str, num_nodes: int = 3
 ) -> torch.nn.Module:
     """The randomly initialised model described by the YAML `model_config`
-    for `num_nodes` variables (the construction step of `load_model`).
-
-    The class is resolved by resolve_model_class from the optional YAML keys
-    intervention_encoding, model_class and prediction_head (default:
-    layerwise, LayerwiseMixedContextMoGModel, marginal), exactly as in
-    mixed_train.py. share_intervention_encoder absent means True (the shared
-    flag network). The joint_* keys are checked as in mixed_train.py (given
-    with a marginal head: ValueError).
-    """
-    from CITNP.models.mixed_context_model import resolve_model_class
-    from CITNP.models.prediction_heads import check_joint_head_settings
-    from CITNP.models.regime_axis import REG_AXIS_CONFIG_KEYS
-
-    m = load_config_mapping(model_config)
-    model_cls, _ = resolve_model_class(
-        m.get("intervention_encoding"),
-        m.get("model_class"),
-        m.get("prediction_head"),
+    for `num_nodes` variables (the construction step of `load_model`)."""
+    return build_model_from_mapping(
+        load_config_mapping(model_config), device, num_nodes
     )
-    is_joint = getattr(model_cls, "prediction_head", "marginal") == "joint"
-    joint_settings = check_joint_head_settings(
-        m, "joint" if is_joint else "marginal", m["num_mixture_components"]
-    )
-    cfg = CausalInfModelConfig(
-        d_model=m["d_model"],
-        emb_depth=m["emb_depth"],
-        dim_feedforward=m["dim_feedforward"],
-        nhead=m["nhead"],
-        dropout=0.0,
-        num_layers_encoder=m["num_layers_encoder"],
-        num_nodes=num_nodes,
-        sample_attn_mode=m["sample_attn_mode"],
-        linear_attention=m.get("linear_attention", False),
-        qk_norm=bool(m.get("qk_norm", True)),
-        mean_loss_across_samples=bool(m.get("mean_loss_across_samples", True)),
-        device=device,
-        dtype="float32",
-        num_mixture_components=m["num_mixture_components"],
-        scale_conditioning=m.get("scale_conditioning", "none"),
-        # reg_axis / reg_axis_full only; absent keys keep the dataclass
-        # defaults
-        **{k: m[k] for k in REG_AXIS_CONFIG_KEYS if k in m},
-        # layerwise only; absent = the shared flag network (default)
-        share_intervention_encoder=bool(
-            m.get("share_intervention_encoder", True)
-        ),
-        prediction_head="joint" if is_joint else "marginal",
-        **joint_settings,
-    )
-    return model_cls(cfg)
 
 
 SEPARATE_FLAG_NETWORK_PREFIX = "encoder.flag_code."

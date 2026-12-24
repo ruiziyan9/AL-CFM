@@ -1,6 +1,5 @@
-"""Tests for the evaluation CLI's plotting commands and the deprecated module shims."""
+"""Tests for the evaluation CLI and its plotting commands."""
 
-import importlib
 import shutil
 import sys
 from pathlib import Path
@@ -18,14 +17,6 @@ KSHOT_FIGURES = [
     "varratio",
     "qtype",
     "by_t",
-]
-SHIMS = [
-    "eval_d3_kshot",
-    "eval_d3_oracle",
-    "oracle_bank",
-    "oracle_lingauss",
-    "plot_kshot_extra",
-    "plot_monitoring",
 ]
 
 
@@ -61,26 +52,6 @@ def test_plots_does_not_import_torch():
 
     code = "import sys, CITNP.evaluation.plots; assert 'torch' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], check=True)
-
-
-@pytest.mark.parametrize("name", SHIMS)
-def test_shim_warns_and_has_main(name):
-    mod = importlib.import_module(f"CITNP.evaluation.{name}")
-    with pytest.warns(DeprecationWarning):
-        mod = importlib.reload(mod)
-    if name != "oracle_lingauss":
-        assert callable(mod.main)
-
-
-def test_oracle_lingauss_reexports():
-    from CITNP.evaluation import oracle, tasks
-
-    with pytest.warns(DeprecationWarning):
-        old = importlib.reload(
-            importlib.import_module("CITNP.evaluation.oracle_lingauss")
-        )
-    assert old.LinGaussOracle is oracle.LinGaussOracle
-    assert old.make_context is tasks.make_context
 
 
 # --------------------------------------------------------------------------- #
@@ -356,11 +327,12 @@ def test_plot_kshot_example_refuses_an_unknown_design(tmp_path, capsys):
     assert "do(X9)" in capsys.readouterr().err
 
 
-def test_eval_kshot_example_script_dry_run_both_ways():
+@pytest.mark.parametrize("cluster", ["bmrc", "arc"])
+def test_eval_kshot_example_script_dry_run_both_ways(cluster):
     import os
     import subprocess
 
-    script = REPO / "CITNP/experiments/bmrc/eval_kshot_example.sh"
+    script = REPO / "scripts" / "slurm" / cluster / "eval_kshot_example.sh"
 
     def dry_run(**env):
         base = {
@@ -388,6 +360,36 @@ def test_eval_kshot_example_script_dry_run_both_ways():
     from_file = dry_run(EXAMPLE_FILE="model.yaml", DATA_CFG="d3.yaml")
     assert "--example_file model.yaml" in from_file
     assert "--fixed_graph_edges" not in from_file
+
+
+@pytest.mark.parametrize("cluster", ["bmrc", "arc"])
+def test_eval_active_learning_script_dry_run(cluster):
+    import os
+    import subprocess
+
+    script = REPO / "scripts" / "slurm" / cluster / "eval_active_learning.sh"
+    out = subprocess.run(
+        ["bash", str(script)],
+        env={
+            **os.environ,
+            "DRY_RUN": "1",
+            "CKPT": "ckpt.pt",
+            "MODEL_CFG": "m.yaml",
+            "DATA_CFG": "d5.yaml",
+            "OUT_PREFIX": "out/fig4_a",
+            "ARRAY_ID": "2",
+            "TASKS_PER_JOB": "2",
+            "INFO_GAIN_OBJECTIVE": "entropy_reduction",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "causal_active_learning.integrations.citnp run" in out
+    assert "--task_indices 4,5" in out
+    assert "--information_gain_objective entropy_reduction" in out
+    assert "--out out/fig4_a_part2" in out
+    assert "abci_figure_4_all_intervenable.yaml" in out
 
 
 def test_kshot_example_requires_a_model_source(tmp_path):

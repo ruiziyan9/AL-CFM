@@ -1,6 +1,6 @@
-"""Config inheritance with `extends` (CITNP/utils/config_files.py) and the
-config fingerprint of CITNP/experiments/bmrc/train.sh, which must cover every
-file a config is built from."""
+"""Config inheritance with `extends` (CITNP/utils/config_files.py), Python
+managed-run dry-run / fingerprinting (mixed_train.py), and the unified Slurm
+wrappers under scripts/slurm/{bmrc,arc}/."""
 
 import dataclasses
 import hashlib
@@ -16,7 +16,7 @@ import yaml  # type: ignore[import-untyped]
 
 from CITNP.datasets.create_mixed_regime_chunks import load_config
 from CITNP.datasets.mixed_regime_generator import MixedRegimeConfig
-from CITNP.experiments.mixed_train import MODEL_KEYS
+from CITNP.experiments.mixed_train import MODEL_KEYS, main, parse_args
 from CITNP.utils.config_files import (
     config_file_chain,
     config_fingerprint,
@@ -25,15 +25,19 @@ from CITNP.utils.config_files import (
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIGS = REPO / "CITNP" / "experiments" / "configs"
-TRAIN_SCRIPT = REPO / "CITNP" / "experiments" / "bmrc" / "train.sh"
+TRAIN_SCRIPTS = {
+    "bmrc": REPO / "scripts" / "slurm" / "bmrc" / "train.sh",
+    "arc": REPO / "scripts" / "slurm" / "arc" / "train.sh",
+}
 SHIPPED_CONFIGS = sorted(CONFIGS.glob("*.yaml"))
+SHIPPED_TRAIN_CONFIGS = sorted((CONFIGS / "train").glob("*.yaml"))
 CHILD = CONFIGS / "oracle_d5_iw_a15.yaml"
 PARENT = CONFIGS / "oracle_d3_iw_a15.yaml"
 MODEL_CONFIG = CONFIGS / "smoke_d3_model.yaml"
 
 needs_bash = pytest.mark.skipif(
-    shutil.which("bash") is None or shutil.which("sha1sum") is None,
-    reason="bash and sha1sum are needed to run train.sh",
+    shutil.which("bash") is None,
+    reason="bash is needed to run Slurm wrapper scripts",
 )
 
 
@@ -50,14 +54,13 @@ def _is_model_config(path: Path) -> bool:
 
 def _train_script_dry_run(
     tmp_path: Path,
+    cluster: str,
     data_config: Path,
     model_config: Path,
     extra_environment: dict[str, str] | None = None,
 ):
-    """Run train.sh with DRY_RUN=1 on the two configs; returns the completed
-    process (not checked). REPO does not exist, so the script stays in the
-    current directory, and OUT is empty, so the run is a fresh one.
-    `extra_environment` adds further train.sh variables."""
+    """Run scripts/slurm/<cluster>/train.sh with DRY_RUN=1; returns the
+    completed process (not checked)."""
     environment = {
         "PATH": os.environ["PATH"],
         "USER": "tester",
@@ -69,30 +72,31 @@ def _train_script_dry_run(
         **(extra_environment or {}),
     }
     return subprocess.run(
-        ["bash", str(TRAIN_SCRIPT)],
+        ["bash", str(TRAIN_SCRIPTS[cluster])],
         env=environment,
         capture_output=True,
         text=True,
     )
 
 
-def _train_script_data_fingerprint(tmp_path: Path, data_config: Path) -> str:
-    """The data-config fingerprint train.sh computes for `data_config`."""
-    result = _train_script_dry_run(tmp_path, data_config, MODEL_CONFIG)
-    assert result.returncode == 0, result.stderr
-    match = re.search(r"^DATA_CFG=.* \(fingerprint (\w+)\)$", result.stdout, re.M)
-    assert match, result.stdout
-    assert "sha1" not in result.stdout  # the label is "fingerprint"
-    return match.group(1)
-
-
-def _train_script_data_chain(tmp_path: Path, data_config: Path) -> list[Path]:
-    """The files train.sh reports the data config is built from."""
-    result = _train_script_dry_run(tmp_path, data_config, MODEL_CONFIG)
-    assert result.returncode == 0, result.stderr
-    data_section = result.stdout.split("DATA_CFG=", 1)[1].split("MODEL_CFG=")[0]
-    listed = re.findall(r"^#     (.+)$", data_section, re.M)
-    return [Path(line) for line in listed]
+def _python_dry_run(
+    tmp_path: Path,
+    capsys,
+    data_config: Path,
+    model_config: Path,
+    extra_args: list[str] | None = None,
+) -> str:
+    argv = [
+        "--data_config", str(data_config),
+        "--model_config", str(model_config),
+        "--results_path", str(tmp_path / "out"),
+        "--auto_resume",
+        "--auto_oracle_bank",
+        "--dry_run",
+        *(extra_args or []),
+    ]
+    main(parse_args(argv))
+    return capsys.readouterr().out
 
 
 # ------------------------------------------------------------- merge rules
@@ -267,113 +271,94 @@ def test_five_variable_config_differs_from_its_parent_in_stated_fields_only():
     assert config_file_chain(CHILD) == [PARENT, CHILD]
 
 
-# ------------------------------------------------- train.sh agrees with Python
+# ------------------------------ managed dry-run & unified Slurm train wrappers
 
 
-@needs_bash
-def test_train_script_chain_matches_python_chain(tmp_path):
-    assert _train_script_data_chain(tmp_path, CHILD) == config_file_chain(CHILD)
+@pytest.mark.parametrize(
+    "path", SHIPPED_TRAIN_CONFIGS, ids=lambda path: path.name
+)
+def test_every_shipped_train_config_loads(path):
+    from CITNP.experiments.mixed_train import TRAIN_KEYS
 
-    # Two listed parents, one of them with a parent of its own in another
-    # directory, a comment on the extends line and quoted paths.
-    _write(tmp_path, "base/grandparent.yaml", "alpha: 1\n")
-    _write(tmp_path, "base/first.yaml", "extends: grandparent.yaml\nbeta: 1\n")
-    _write(tmp_path, "second.yaml", "beta: 2\n")
-    child = _write(
-        tmp_path,
-        "child.yaml",
-        "# header\nextends: ['base/first.yaml', \"second.yaml\"]  # parents\n"
-        "gamma: 3\n",
-    )
-    python_chain = config_file_chain(child)
-    assert [file.name for file in python_chain] == [
-        "grandparent.yaml",
-        "first.yaml",
-        "second.yaml",
-        "child.yaml",
-    ]
-    script_chain = _train_script_data_chain(tmp_path, child)
-    assert [file.resolve() for file in script_chain] == [
-        file.resolve() for file in python_chain
-    ]
+    resolved = load_config_mapping(path)
+    assert isinstance(resolved, dict) and resolved
+    assert set(resolved) <= set(TRAIN_KEYS)
 
 
-@needs_bash
-@pytest.mark.parametrize("path", SHIPPED_CONFIGS, ids=lambda path: path.name)
-def test_fingerprint_of_file_without_extends_is_unchanged(tmp_path, path):
-    if "extends" in yaml.safe_load(path.read_text()):
-        pytest.skip("this config uses extends")
-    old_fingerprint = subprocess.run(
-        f"sha1sum '{path}' | cut -c1-10",
-        shell=True,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    assert old_fingerprint == hashlib.sha1(path.read_bytes()).hexdigest()[:10]
-    assert _train_script_data_fingerprint(tmp_path, path) == old_fingerprint
-    assert config_fingerprint(path) == old_fingerprint
-    # No chain is listed for a file that stands alone.
-    assert _train_script_data_chain(tmp_path, path) == []
+def test_python_dry_run_reports_chain_and_fingerprint(tmp_path, capsys):
+    out = _python_dry_run(tmp_path, capsys, CHILD, MODEL_CONFIG)
+    fp = config_fingerprint(CHILD)
+    assert f"DATA_CFG={CHILD} (fingerprint {fp})" in out
+    data_section = out.split("DATA_CFG=", 1)[1].split("MODEL_CFG=")[0]
+    listed = [Path(line) for line in re.findall(r"^#     (.+)$", data_section, re.M)]
+    assert listed == config_file_chain(CHILD)
 
-
-@needs_bash
-def test_fingerprint_covers_the_whole_chain(tmp_path):
-    parent = _write(tmp_path, "parent.yaml", "alpha: 1\nbeta: 1\n")
+    # Editing a parent changes the child's fingerprint.
+    parent = _write(tmp_path, "parent.yaml", "alpha: 1\n")
     child = _write(tmp_path, "child.yaml", "extends: parent.yaml\nbeta: 2\n")
-    before = _train_script_data_fingerprint(tmp_path, child)
+    before = config_fingerprint(child)
     joined = b"".join(file.read_bytes() for file in config_file_chain(child))
     assert before == hashlib.sha1(joined).hexdigest()[:10]
-    assert before == config_fingerprint(child)  # Python computes the same
-
-    parent.write_text("alpha: 5\nbeta: 1\n")  # edit the parent only
-    after = _train_script_data_fingerprint(tmp_path, child)
-    assert after != before
-    assert _train_script_data_fingerprint(tmp_path, parent) != before
+    parent.write_text("alpha: 5\n")
+    assert config_fingerprint(child) != before
 
 
-@needs_bash
-def test_train_script_aborts_on_cycle_and_on_missing_parent(tmp_path):
+@pytest.mark.parametrize("path", SHIPPED_CONFIGS, ids=lambda path: path.name)
+def test_fingerprint_of_file_without_extends_is_unchanged(path):
+    if "extends" in yaml.safe_load(path.read_text()):
+        pytest.skip("this config uses extends")
+    expected = hashlib.sha1(path.read_bytes()).hexdigest()[:10]
+    assert config_fingerprint(path) == expected
+    assert config_file_chain(path) == [path]
+
+
+def test_python_dry_run_aborts_on_cycle_and_missing_parent(tmp_path, capsys):
     first = _write(tmp_path, "first.yaml", "extends: nested/second.yaml\n")
     _write(tmp_path, "nested/second.yaml", "extends: ../first.yaml\n")
-    result = _train_script_dry_run(tmp_path, first, MODEL_CONFIG)
-    assert result.returncode != 0 and "cycle" in result.stderr
+    with pytest.raises(ValueError, match="cycle"):
+        _python_dry_run(tmp_path, capsys, first, MODEL_CONFIG)
 
     orphan = _write(tmp_path, "orphan.yaml", "extends: no_such_parent.yaml\n")
-    result = _train_script_dry_run(tmp_path, orphan, MODEL_CONFIG)
-    assert result.returncode != 0 and "no_such_parent.yaml" in result.stderr
+    with pytest.raises(FileNotFoundError, match="no_such_parent.yaml"):
+        _python_dry_run(tmp_path, capsys, orphan, MODEL_CONFIG)
 
 
 @needs_bash
-def test_skip_oracle_bank_trains_without_a_bank(tmp_path):
+@pytest.mark.parametrize("cluster", ["bmrc", "arc"])
+def test_skip_oracle_bank_trains_without_a_bank(tmp_path, cluster):
     result = _train_script_dry_run(
-        tmp_path, CHILD, MODEL_CONFIG, {"SKIP_ORACLE_BANK": "1"}
+        tmp_path, cluster, CHILD, MODEL_CONFIG, {"SKIP_ORACLE_BANK": "1"}
     )
     assert result.returncode == 0, result.stderr
-    assert "# oracle bank: skipped (SKIP_ORACLE_BANK=1)" in result.stdout
-    assert not re.search(r"^BANK=", result.stdout, re.M)
-    assert "--oracle_bank" not in result.stdout
-    assert "--oracle_every" not in result.stdout
-    assert "CITNP.evaluation.oracle_bank" not in result.stdout  # no build
+    assert "--auto_oracle_bank" not in result.stdout
+    assert "--train_config CITNP/experiments/configs/train/default.yaml" in result.stdout
     assert "CITNP.experiments.mixed_train" in result.stdout
 
 
 @needs_bash
-def test_oracle_bank_is_used_unless_skipped(tmp_path):
-    unset = _train_script_dry_run(tmp_path, PARENT, MODEL_CONFIG)
+@pytest.mark.parametrize("cluster", ["bmrc", "arc"])
+def test_oracle_bank_is_used_unless_skipped(tmp_path, cluster):
+    unset = _train_script_dry_run(tmp_path, cluster, PARENT, MODEL_CONFIG)
     assert unset.returncode == 0, unset.stderr
-    assert "skipped" not in unset.stdout
-    bank = re.search(r"^BANK=(.+)$", unset.stdout, re.M)
-    assert bank, unset.stdout
-    assert f"--oracle_bank {bank.group(1)} \\\n" in unset.stdout
-    assert "--oracle_every 2500 \\\n" in unset.stdout
-    assert "CITNP.evaluation.oracle_bank" in unset.stdout  # bank build shown
+    assert "--auto_oracle_bank" in unset.stdout
+    assert "--auto_resume" in unset.stdout
 
-    # Only the value 1 skips; 0 is the default behaviour, line for line.
     zero = _train_script_dry_run(
-        tmp_path, PARENT, MODEL_CONFIG, {"SKIP_ORACLE_BANK": "0"}
+        tmp_path, cluster, PARENT, MODEL_CONFIG, {"SKIP_ORACLE_BANK": "0"}
     )
     assert zero.returncode == 0 and zero.stdout == unset.stdout
+
+
+@needs_bash
+def test_bmrc_and_arc_train_wrappers_emit_same_hyperparameters(tmp_path):
+    """BMRC and ARC share the exact same default train_config (no drift)."""
+    bmrc = _train_script_dry_run(tmp_path, "bmrc", CHILD, MODEL_CONFIG)
+    arc = _train_script_dry_run(tmp_path, "arc", CHILD, MODEL_CONFIG)
+    assert bmrc.returncode == 0 and arc.returncode == 0
+    # Drop the first header line (which names cluster=bmrc vs cluster=arc)
+    bmrc_body = bmrc.stdout.splitlines()[1:]
+    arc_body = arc.stdout.splitlines()[1:]
+    assert bmrc_body == arc_body
 
 
 # ------------------------------------------------------ readers use extends

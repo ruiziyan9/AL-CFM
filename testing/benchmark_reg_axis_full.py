@@ -42,8 +42,11 @@ from CITNP.models.mixed_context_model import (
     INTERVENTION_ENCODINGS,
     resolve_model_class,
 )
-from CITNP.models.regime_axis import REG_AXIS_CONFIG_KEYS, group_regimes
-from CITNP.models.regime_axis_full import REG_AXIS_FULL_CONFIG_KEYS
+from CITNP.models.encoders.regime_axis import (
+    REG_AXIS_CONFIG_KEYS,
+    group_regimes,
+)
+from CITNP.models.encoders.regime_axis_full import REG_AXIS_FULL_CONFIG_KEYS
 from CITNP.utils.configs import CausalInfModelConfig
 
 DEFAULT_ENCODINGS = ("reg_axis_full", "layerwise", "reg_axis")

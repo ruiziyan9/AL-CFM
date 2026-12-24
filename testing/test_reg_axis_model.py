@@ -13,12 +13,12 @@ from CITNP.models.mixed_context_model import (
     LayerwiseMixedContextMoGModel,
     resolve_model_class,
 )
-from CITNP.models.regime_axis import (
+from CITNP.models.encoders.regime_axis import (
     RegimeAxisEncoder,
     RegimeAxisMixedContextMoGModel,
     group_regimes,
 )
-from CITNP.models.regime_axis.pooling import pooling_mask
+from CITNP.models.encoders.regime_axis.pooling import pooling_mask
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_mixed_context_model import tiny_config  # noqa: E402

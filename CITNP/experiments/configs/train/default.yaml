@@ -1,0 +1,19 @@
+# Default GPU training recipe (shared across BMRC and ARC).
+# Pass to mixed_train.py with --train_config; any CLI flag overrides these values.
+device: cuda
+dtype: float32
+amp_bf16: true
+batch_size: 256
+iterations_per_epoch: 200
+epochs: 500
+optimizer: adam
+learning_rate: 5.0e-4
+lr_warmup_ratio: 0.02
+lr_schedule: cosine
+save_checkpoint_every_n_steps: 2500
+val_iterations: 50
+test_iterations: 50
+num_workers: 4
+log_step: 500
+oracle_every: 2500
+seed: 0

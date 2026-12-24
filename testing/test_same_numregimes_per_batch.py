@@ -34,7 +34,7 @@ from CITNP.experiments.mixed_train import (
     build_trainer,
     parse_args,
 )
-from CITNP.models.regime_axis import group_regimes
+from CITNP.models.encoders.regime_axis import group_regimes
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_presimulated_data as presimulated

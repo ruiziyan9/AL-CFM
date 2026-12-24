@@ -62,7 +62,7 @@ from CITNP.models.mixed_context_model import (
     resolve_model_class,
 )
 from CITNP.models.nncomponents import JointMoGPredictor
-from CITNP.models.prediction_heads import check_joint_head_settings
+from CITNP.models.heads import check_joint_head_settings
 from CITNP.trainer.mixed_context_trainer import (
     MixedContextTrainer,
     prepare_mixed_batch,

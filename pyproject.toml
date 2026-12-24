@@ -1,3 +1,52 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "CITNP"
+version = "0.1.0"
+description = "Causal Inference Transformer Neural Processes and Causal Active Learning"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "einops>=0.8",
+    "h5py>=3.11",
+    "matplotlib>=3.9",
+    "networkx>=3.2",
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "python-igraph>=0.11",
+    "pyyaml>=6.0",
+    "scipy>=1.13",
+    "torch>=2.5",
+    "tqdm>=4.64",
+    "wandb>=0.19",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pre-commit",
+    "pytest",
+    "ruff",
+]
+
+[tool.setuptools.packages.find]
+include = [
+    "CITNP",
+    "CITNP.*",
+    "causal_active_learning",
+    "causal_active_learning.*",
+]
+
+[tool.setuptools.package-data]
+"CITNP.experiments" = [
+    "configs/*.yaml",
+    "configs/*/*.yaml",
+]
+"causal_active_learning.integrations.citnp" = [
+    "configs/*.yaml",
+]
+
 [tool.ruff]
 line-length = 82
 lint.extend-select = ["RUF012", "RUF100", "RUF200"]

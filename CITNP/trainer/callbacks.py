@@ -12,7 +12,6 @@ from CITNP.utils.configs import (
     OptimizerConfig,
     TrainingConfig,
 )
-from CITNP.utils.plotting import plot_predictions_to_wandb
 
 
 class Callback:
@@ -166,15 +165,6 @@ class WandbLoggingCallback(Callback):
     def on_validation_end(self, trainer, validation_logs):
         if self.log_config.use_wandb and self._wandb_initialized:
             log_data = {f"val/{k}": v for k, v in validation_logs.items()}
-            if self.log_config.plot_validation_samples:
-                plots = plot_predictions_to_wandb(
-                    metric_dict={},
-                    model=trainer.model,
-                    loader=trainer.val_loader,
-                    num_plots=self.log_config.num_validation_plots,
-                    device=trainer.device,
-                )
-                log_data.update(plots)
             wandb.log(log_data, step=trainer.global_step)
 
     def on_train_end(self, trainer):
@@ -182,11 +172,20 @@ class WandbLoggingCallback(Callback):
             wandb.finish()
 
 
-class CheckpointCallback(Callback):
-    """Saves model checkpoints."""
+CHECKPOINT_SCHEMA_VERSION = 1
 
-    def __init__(self, log_config: LoggingConfig):
+
+class CheckpointCallback(Callback):
+    """Saves model checkpoints, optionally embedding self-describing run
+    metadata (`model_config`, `num_nodes`, `data_config`, etc.)."""
+
+    def __init__(
+        self,
+        log_config: LoggingConfig,
+        metadata: dict | None = None,
+    ):
         self.log_config = log_config
+        self.metadata = dict(metadata) if metadata is not None else {}
         self.best_val_loss = float("inf")
 
     def on_train_begin(self, trainer):
@@ -215,6 +214,7 @@ class CheckpointCallback(Callback):
     def _save_checkpoint(self, trainer, filename_suffix: str):
         save_path = self.log_config.save_dir / f"{filename_suffix}.pt"
         state = {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
             "model_state_dict": trainer.model.state_dict(),
             "optimizer_state_dict": trainer.optimizer.state_dict(),
             "scheduler_state_dict": (
@@ -223,7 +223,7 @@ class CheckpointCallback(Callback):
             "global_step": trainer.global_step,
             "epoch": trainer.current_epoch,
             "best_val_loss": self.best_val_loss,
-            # Add any other state you want to save (e.g., best_val_loss)
+            **self.metadata,
         }
         th.save(state, save_path)
         print(f"Checkpoint saved to {save_path}")

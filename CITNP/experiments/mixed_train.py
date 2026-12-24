@@ -53,11 +53,13 @@ size, optimiser, logging, --num_workers, --seed, ...). Extra arguments:
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import math
+import os
+import shlex
 import sys
 from pathlib import Path
-import os
 
 import torch
 import yaml  # type: ignore[import-untyped]
@@ -81,28 +83,16 @@ from CITNP.datasets.mixed_regime_generator import (
     with_config_defaults,
 )
 
-from CITNP.models.mixed_context_model import (
-    INTERVENTION_ENCODINGS,
-    LayerwiseMixedContextModel,
-    LayerwiseMixedContextMoGModel,
+from CITNP.models.checkpoints import (
     load_r1_checkpoint,
     load_upstream_checkpoint,
-    resolve_model_class,
 )
-from CITNP.models.prediction_heads import (
-    JOINT_CONFIG_KEYS,
-    PREDICTION_HEADS,
-    check_joint_head_settings,
-)
-from CITNP.models.regime_axis import (
-    REG_AXIS_CONFIG_KEYS,
-    RegimeAxisMixedContextModel,
-    RegimeAxisMixedContextMoGModel,
-)
-from CITNP.models.regime_axis_full import (
-    REG_AXIS_FULL_CONFIG_KEYS,
-    RegimeAxisFullMixedContextModel,
-    RegimeAxisFullMixedContextMoGModel,
+from CITNP.models.encoders import REG_AXIS_CONFIG_KEYS
+from CITNP.models.heads import JOINT_CONFIG_KEYS, PREDICTION_HEADS
+from CITNP.models.registry import (
+    INTERVENTION_ENCODINGS,
+    build_model_config,
+    is_layerwise_class,
 )
 from CITNP.models.scale_conditioning import SCALE_CONDITIONING_OPTIONS
 
@@ -115,8 +105,11 @@ from CITNP.trainer.callbacks import (
 )
 from CITNP.trainer.mixed_context_trainer import MixedContextTrainer
 from CITNP.trainer.monitor_callbacks import OracleGapCallback, TrainStatsCallback
-from CITNP.utils.config_files import load_config_mapping
-from CITNP.utils.configs import CausalInfModelConfig
+from CITNP.utils.config_files import (
+    config_file_chain,
+    config_fingerprint,
+    load_config_mapping,
+)
 from CITNP.utils.default_args import (
     _str_to_bool,
     build_default_args_parser,
@@ -193,9 +186,37 @@ SELECTION_KEYS = (
     "prediction_head",
 )
 
+# Keys accepted in a --train_config YAML (standard precedence: explicit CLI
+# flags > --train_config YAML > parser defaults).
+TRAIN_KEYS = (
+    "batch_size",
+    "iterations_per_epoch",
+    "epochs",
+    "learning_rate",
+    "lr_warmup_ratio",
+    "lr_schedule",
+    "optimizer",
+    "muon_lr",
+    "muon_momentum",
+    "weight_decay",
+    "amp_bf16",
+    "dtype",
+    "device",
+    "save_checkpoint_every_n_steps",
+    "val_iterations",
+    "test_iterations",
+    "num_workers",
+    "log_step",
+    "seed",
+    "normalise",
+    "same_numregimes_per_batch",
+    "oracle_every",
+)
+
 # Run-level data options (how tasks are batched; not part of the prior or of
 # the model), written next to resolved_model_config.yaml.
 RESOLVED_DATA_OPTIONS_FILE = "resolved_data_options.yaml"
+RESOLVED_TRAIN_CONFIG_FILE = "resolved_train_config.yaml"
 
 
 def resolved_data_options(args: argparse.Namespace) -> dict:
@@ -238,8 +259,20 @@ def _parse_with_explicit(
 def parse_args(argv=None) -> argparse.Namespace:
     """Mixed-training arguments plus every upstream default argument."""
     extra = argparse.ArgumentParser(add_help=False)
-    extra.add_argument("--data_config", required=True)
+    extra.add_argument(
+        "--data_config",
+        default=None,
+        help="prior config YAML (optional when --dataset_config is given: "
+        "defaults to the dataset config's prior_config)",
+    )
     extra.add_argument("--model_config", default=None)
+    extra.add_argument(
+        "--train_config",
+        default=None,
+        help="training recipe YAML (batch_size, learning_rate, optimizer, "
+        "amp_bf16, epochs, ...); supports `extends`; explicit CLI flags "
+        "override YAML values",
+    )
     extra.add_argument("--init_from_upstream", default=None)
     extra.add_argument(
         "--init_from_r1",
@@ -367,6 +400,38 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     extra.add_argument("--oracle_every", type=int, default=2500)
     extra.add_argument(
+        "--auto_oracle_bank",
+        action="store_true",
+        help="resolve the oracle bank path under <results_path>/banks/ by "
+        "data-config fingerprint and build it atomically if missing "
+        "(ignored when --oracle_bank is given)",
+    )
+    extra.add_argument(
+        "--bank_args",
+        default="",
+        help="extra arguments forwarded to `CITNP.evaluation bank` when "
+        "--auto_oracle_bank builds a missing bank",
+    )
+    extra.add_argument(
+        "--auto_resume",
+        action="store_true",
+        help="if <results_path>/results/<run_name>/last_model.pt exists, "
+        "verify config fingerprints in <results_path>/run_hashes/<run_name>.txt "
+        "and resume automatically; abort on config mismatch",
+    )
+    extra.add_argument(
+        "--force_resume",
+        action="store_true",
+        help="with --auto_resume: allow resuming a run that has no recorded "
+        "run_hashes file yet (a fingerprint mismatch is never overridden)",
+    )
+    extra.add_argument(
+        "--dry_run",
+        action="store_true",
+        help="print resolved configs, fingerprints, bank and resume plan, "
+        "then exit without loading data or launching training",
+    )
+    extra.add_argument(
         "--resume_full",
         default=None,
         help="checkpoint (e.g. last_model.pt) of THIS run to continue: model, "
@@ -390,7 +455,238 @@ def parse_args(argv=None) -> argparse.Namespace:
     for k, v in vars(mixed).items():
         setattr(args, k, v)
     args._cli_explicit = extra_explicit | default_explicit
+    if args.data_config is None:
+        if args.dataset_config:
+            ds_cfg = load_presimulated_dataset_config(args.dataset_config)
+            args.data_config = str(prior_config_path(ds_cfg))
+        else:
+            extra.error(
+                "the following arguments are required: --data_config "
+                "(or pass --dataset_config)"
+            )
     return args
+
+
+def apply_train_config(args: argparse.Namespace) -> None:
+    """Apply --train_config YAML onto args with standard precedence:
+    explicit CLI flags > YAML > parser defaults. Supports `extends`."""
+    if not getattr(args, "train_config", None) or getattr(
+        args, "_train_config_applied", False
+    ):
+        return
+    cfg = load_config_mapping(args.train_config)
+    cli_explicit: set[str] = set(getattr(args, "_cli_explicit", ()))
+    for k, v in cfg.items():
+        if k not in TRAIN_KEYS:
+            raise ValueError(f"Unknown train_config key {k!r}")
+        if k in cli_explicit:
+            continue
+        setattr(args, k, v)
+    args._train_config_applied = True
+
+
+def resolved_train_config(args: argparse.Namespace) -> dict:
+    """The run's resolved training hyperparameters, written to
+    RESOLVED_TRAIN_CONFIG_FILE."""
+    return {
+        k: getattr(args, k)
+        for k in TRAIN_KEYS
+        if getattr(args, k, None) is not None
+    }
+
+
+def _print_config_chain(path: str) -> None:
+    chain = config_file_chain(path)
+    if len(chain) > 1:
+        print(
+            "#   built from, in merge order (the fingerprint covers all of them):"
+        )
+        for item in chain:
+            print(f"#     {item}")
+
+
+def _compute_run_hashes(
+    args: argparse.Namespace,
+) -> tuple[str, str, str | None, str | None, str | None]:
+    """Compute (want_hashes_text, data_hash, model_hash, train_hash,
+    presimulated_train_fingerprint)."""
+    data_hash = config_fingerprint(args.data_config)
+    lines = [f"data={data_hash}"]
+    model_hash = None
+    if args.model_config:
+        model_hash = config_fingerprint(args.model_config)
+        lines.append(f"model={model_hash}")
+    train_hash = None
+    if getattr(args, "train_config", None):
+        train_hash = config_fingerprint(args.train_config)
+        lines.append(f"train={train_hash}")
+    train_data_fp = None
+    if args.dataset_config:
+        ds_cfg = load_presimulated_dataset_config(args.dataset_config)
+        data_root = resolve_data_root(args.data_root)
+        train_json = split_directory(ds_cfg, data_root, "train") / "config.json"
+        train_data_fp = (
+            file_fingerprint(train_json) if train_json.is_file() else "missing"
+        )
+        lines.append(f"presimulated_train_data={train_data_fp}")
+    # Include explicit CLI overrides of training/model keys so changing e.g.
+    # EXTRA_ARGS="--optimizer muon" cannot silently resume a mismatched run.
+    cli_explicit = sorted(
+        k
+        for k in getattr(args, "_cli_explicit", ())
+        if k in (*MODEL_KEYS, *TRAIN_KEYS)
+    )
+    if cli_explicit:
+        override_payload = json.dumps(
+            {k: getattr(args, k) for k in cli_explicit},
+            sort_keys=True,
+            default=str,
+        )
+        override_hash = hashlib.sha1(override_payload.encode()).hexdigest()[:10]
+        lines.append(f"cli_overrides={override_hash}")
+    return "\n".join(lines), data_hash, model_hash, train_hash, train_data_fp
+
+
+def prepare_managed_run(args: argparse.Namespace) -> bool:
+    """Handle --auto_resume, --auto_oracle_bank and --dry_run.
+
+    Returns True when --dry_run was requested (caller should exit without
+    starting training), False otherwise.
+    """
+    results_path = (
+        Path.cwd() if args.results_path is None else Path(args.results_path)
+    )
+    if args.run_name is None:
+        data_stem = Path(args.data_config).stem
+        model_stem = (
+            Path(args.model_config).stem if args.model_config else "default"
+        )
+        args.run_name = f"{data_stem}__{model_stem}__s{args.seed}"
+
+    want_hashes, data_hash, model_hash, train_hash, train_data_fp = (
+        _compute_run_hashes(args)
+    )
+    run_dir = results_path / "results" / args.run_name
+    ckpt = run_dir / "last_model.pt"
+    hashes_file = results_path / "run_hashes" / f"{args.run_name}.txt"
+
+    record_hashes = False
+    if args.auto_resume and not args.resume_full:
+        if ckpt.is_file():
+            if hashes_file.is_file():
+                recorded = hashes_file.read_text().strip()
+                if recorded != want_hashes:
+                    raise ValueError(
+                        f"ABORT: run {args.run_name!r} has a checkpoint "
+                        f"recorded with different configs.\n"
+                        f"  recorded ({hashes_file}):\n"
+                        + "\n".join(f"    {ln}" for ln in recorded.splitlines())
+                        + "\n  current:\n"
+                        + "\n".join(
+                            f"    {ln}" for ln in want_hashes.splitlines()
+                        )
+                        + "\n  Use a new --run_name, or restore the original configs."
+                    )
+                args.resume_full = str(ckpt)
+            elif args.force_resume:
+                args.resume_full = str(ckpt)
+                record_hashes = True
+            else:
+                raise ValueError(
+                    f"ABORT: run {args.run_name!r} has a checkpoint at {ckpt} "
+                    f"but no {hashes_file}, so its configs cannot be verified. "
+                    "Use a new --run_name, or pass --force_resume if you know "
+                    "the current configs match the original run."
+                )
+        else:
+            record_hashes = True
+
+    bank_path: Path | None = None
+    if args.auto_oracle_bank and not args.oracle_bank:
+        bank_path = (
+            results_path
+            / "banks"
+            / f"{Path(args.data_config).stem}__{data_hash}.pkl"
+        )
+        args.oracle_bank = str(bank_path)
+
+    if args.dry_run:
+        print("# DRY RUN: nothing is built or launched")
+        print(f"OUT={results_path}")
+        print(f"RUN={args.run_name}")
+        print(f"DATA_CFG={args.data_config} (fingerprint {data_hash})")
+        _print_config_chain(args.data_config)
+        if args.model_config:
+            print(f"MODEL_CFG={args.model_config} (fingerprint {model_hash})")
+            _print_config_chain(args.model_config)
+        if args.train_config:
+            print(f"TRAIN_CFG={args.train_config} (fingerprint {train_hash})")
+            _print_config_chain(args.train_config)
+        if args.dataset_config:
+            print(f"DATASET_CONFIG={args.dataset_config}")
+            print(f"train split config.json fingerprint: {train_data_fp}")
+        if args.oracle_bank:
+            print(f"BANK={args.oracle_bank}")
+            if Path(args.oracle_bank).is_file():
+                print("# bank exists: not rebuilt")
+            elif args.auto_oracle_bank:
+                extra_bank = f" {args.bank_args}" if args.bank_args else ""
+                print(
+                    "# bank missing: will build first with "
+                    f"`python -m CITNP.evaluation bank --data_config "
+                    f"{args.data_config} --out {args.oracle_bank}{extra_bank}`"
+                )
+        else:
+            print("# oracle bank: skipped")
+        if args.resume_full and record_hashes:
+            print(
+                f"# resume: yes, --force_resume (hashes written to {hashes_file})"
+            )
+        elif args.resume_full:
+            print(f"# resume: yes (configs match {hashes_file})")
+        elif args.auto_resume:
+            print(f"# resume: no (fresh run; hashes written to {hashes_file})")
+        print(
+            "# train:"
+            f" optimizer={args.optimizer}"
+            f" lr={args.learning_rate}"
+            f" schedule={args.lr_schedule}"
+            f" batch_size={args.batch_size}"
+            f" iters_per_epoch={args.iterations_per_epoch}"
+            f" epochs={args.epochs}"
+            f" amp_bf16={args.amp_bf16}"
+            f" device={args.device}"
+            f" seed={args.seed}"
+        )
+        return True
+
+    if args.dataset_config and train_data_fp == "missing":
+        raise FileNotFoundError(
+            "ABORT: no simulated training data for "
+            f"{args.dataset_config}; generate it first with generate_data.sh"
+        )
+
+    if bank_path is not None and not bank_path.is_file():
+        from CITNP.evaluation.__main__ import main as eval_main
+
+        bank_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_bank = bank_path.with_name(f"{bank_path.name}.tmp.{os.getpid()}")
+        bank_argv = [
+            "bank",
+            "--data_config",
+            str(args.data_config),
+            "--out",
+            str(tmp_bank),
+            *shlex.split(args.bank_args or ""),
+        ]
+        eval_main(bank_argv)
+        os.replace(tmp_bank, bank_path)
+
+    if record_hashes:
+        hashes_file.parent.mkdir(parents=True, exist_ok=True)
+        hashes_file.write_text(want_hashes + "\n")
+
+    return False
 
 
 def apply_model_config(args: argparse.Namespace) -> None:
@@ -414,13 +710,6 @@ def apply_model_config(args: argparse.Namespace) -> None:
         if k in cli_explicit:
             continue
         setattr(args, k, v)
-
-
-def _share_intervention_encoder(args: argparse.Namespace) -> bool:
-    """share_intervention_encoder of the model config: the YAML value, or
-    True (the shared flag network, the default) when it is not given."""
-    value = getattr(args, "share_intervention_encoder", None)
-    return True if value is None else bool(value)
 
 
 def restore_full_state(trainer, path) -> None:
@@ -628,6 +917,7 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
     """Datasets, model, configs and callbacks; returns (trainer, model_config)."""
     if data_cfg.qry_mode != "grouped":
         raise ValueError("mixed_train needs a data config with qry_mode: grouped")
+    apply_train_config(args)
     apply_model_config(args)
 
     chunk_directories: dict[str, Path] = {}
@@ -659,92 +949,17 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
     if args.amp_bf16 and "dtype" not in getattr(args, "_cli_explicit", ()):
         args.dtype = "float32"
 
-    model_cls, encoding = resolve_model_class(
-        args.intervention_encoding, args.model_class, args.prediction_head
+    model_cls, encoding, model_config = build_model_config(
+        vars(args),
+        device=args.device,
+        num_nodes=max(data_cfg.num_variables),
+        dtype=args.dtype,
+        validate_encoding=True,
+        init_from_upstream=args.init_from_upstream,
+        init_from_r1=args.init_from_r1,
     )
     is_joint = getattr(model_cls, "prediction_head", "marginal") == "joint"
-    # joint_* keys given (command line or YAML) are checked against the
-    # resolved head before the dataclass is built; absent keys keep its
-    # defaults
-    joint_settings = check_joint_head_settings(
-        vars(args),
-        "joint" if is_joint else "marginal",
-        args.num_mixture_components,
-    )
-    model_config = CausalInfModelConfig(
-        d_model=args.d_model,
-        emb_depth=args.emb_depth,
-        dim_feedforward=args.dim_feedforward,
-        nhead=args.nhead,
-        dropout=0.0,
-        num_layers_encoder=args.num_layers_encoder,
-        num_nodes=max(data_cfg.num_variables),
-        sample_attn_mode=args.sample_attn_mode,
-        linear_attention=args.linear_attention,
-        qk_norm=args.qk_norm,
-        mean_loss_across_samples=args.mean_loss_across_samples,
-        device=args.device,
-        dtype=args.dtype,
-        num_mixture_components=args.num_mixture_components,
-        scale_conditioning=args.scale_conditioning or "none",
-        # reg_axis / reg_axis_full keys absent from the model YAML keep the
-        # dataclass defaults
-        **{
-            k: getattr(args, k)
-            for k in REG_AXIS_CONFIG_KEYS
-            if getattr(args, k, None) is not None
-        },
-        # layerwise only; absent means the shared flag network (default)
-        share_intervention_encoder=_share_intervention_encoder(args),
-        prediction_head="joint" if is_joint else "marginal",
-        **joint_settings,
-    )
-    is_reg_axis = issubclass(
-        model_cls, (RegimeAxisMixedContextModel, RegimeAxisMixedContextMoGModel)
-    )
-    is_reg_axis_full = issubclass(
-        model_cls,
-        (RegimeAxisFullMixedContextModel, RegimeAxisFullMixedContextMoGModel),
-    )
-    stray = [
-        k for k in REG_AXIS_CONFIG_KEYS if getattr(args, k, None) is not None
-    ]
-    if stray and not (is_reg_axis or is_reg_axis_full):
-        raise ValueError(
-            f"{stray} only apply to the reg_axis and reg_axis_full encodings"
-        )
-    unsupported = [k for k in stray if k not in REG_AXIS_FULL_CONFIG_KEYS]
-    if unsupported and is_reg_axis_full:
-        raise ValueError(
-            f"{unsupported} do not apply to the reg_axis_full encoding: it has "
-            "no memory tokens (readers attend to every regime's rows); remove "
-            "the key or use intervention_encoding: reg_axis"
-        )
-    is_layerwise = issubclass(
-        model_cls, (LayerwiseMixedContextModel, LayerwiseMixedContextMoGModel)
-    )
-    if getattr(args, "share_intervention_encoder", None) and not is_layerwise:
-        raise ValueError(
-            "share_intervention_encoder only applies to the layerwise encoding"
-        )
-    for option, value in (
-        ("--init_from_upstream", args.init_from_upstream),
-        ("--init_from_r1", args.init_from_r1),
-    ):
-        if value and is_joint:
-            raise ValueError(
-                f"{option} does not apply to the joint prediction head: warm "
-                "starts from a marginal checkpoint are not supported; train "
-                "the joint model from scratch"
-            )
-    if (is_reg_axis or is_reg_axis_full) and args.init_from_upstream:
-        raise ValueError(
-            f"--init_from_upstream does not apply to {encoding}: its "
-            "transformer parameters have no upstream counterpart; train from "
-            "scratch"
-        )
-    if args.init_from_r1 and not is_layerwise:
-        raise ValueError("--init_from_r1 only applies to the layerwise encoding")
+    is_layerwise = is_layerwise_class(model_cls)
     model = model_cls(model_config)
     print(f"Intervention encoding: {encoding} (model class {model_cls.__name__})")
     if args.init_from_upstream:
@@ -863,6 +1078,19 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
     with open(model_save_dir / "resolved_optimizer_config.yaml", "w") as f:
         yaml.safe_dump(resolved_optimizer, f, sort_keys=False)
 
+    resolved_train = resolved_train_config(args)
+    with open(model_save_dir / RESOLVED_TRAIN_CONFIG_FILE, "w") as f:
+        yaml.safe_dump(resolved_train, f, sort_keys=False)
+
+    checkpoint_metadata = {
+        "model_config": resolved,
+        "num_nodes": int(model_config.num_nodes),
+        "data_config": _json_round_trip(config_mapping(data_cfg)),
+        "data_options": resolved_data_options(args),
+        "train_config": resolved_train,
+        "optimizer_config": resolved_optimizer,
+    }
+
     dataconfig, optimizerconfig, trainingconfig, loggingconfig = (
         convert_trainerdict_to_config(
             {
@@ -908,7 +1136,10 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
     	train_config=trainingconfig,
     ),
         ProgressBarCallback(),
-        CheckpointCallback(log_config=loggingconfig),
+        CheckpointCallback(
+            log_config=loggingconfig,
+            metadata=checkpoint_metadata,
+        ),
         (
             CosineLRCallback(args.learning_rate, args.lr_warmup_ratio)
             if args.lr_schedule == "cosine"
@@ -949,8 +1180,13 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
 
 
 def main(args: argparse.Namespace):
+    apply_train_config(args)
+    apply_model_config(args)
     if args.debug:
         args = overwrite_debug_args(args)
+    if args.auto_resume or args.auto_oracle_bank or args.dry_run:
+        if prepare_managed_run(args):
+            return None, None
     if args.run_name is None:
         args.run_name = _generate_experiment_name()
     set_seed(args.seed)

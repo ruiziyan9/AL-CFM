@@ -37,7 +37,7 @@ Pre-simulated dataset mode: the settings come from a dataset config
     # n writes chunk files i, i + n, i + 2n, ...; files that already exist and
     # load are skipped, so a resubmitted array only fills the gaps.
     DATASET_CONFIG=CITNP/experiments/configs/datasets/oracle_d3_iw_motif__v1.yaml \
-    SPLIT=train sbatch CITNP/experiments/bmrc/generate_presimulated_data.sh
+    SPLIT=train sbatch scripts/slurm/bmrc/generate_data.sh
 
 Example SLURM array on Oxford ARC (one chunk per array job):
 

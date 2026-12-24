@@ -14,16 +14,18 @@ from CITNP.models.mixed_context_model import (
     INTERVENTION_ENCODINGS,
     resolve_model_class,
 )
-from CITNP.models.regime_axis import (
+from CITNP.models.encoders.regime_axis import (
     RegimeAxisMixedContextMoGModel,
     group_regimes,
 )
-from CITNP.models.regime_axis_full import (
+from CITNP.models.encoders.regime_axis_full import (
     RegimeAxisFullEncoder,
     RegimeAxisFullMixedContextMoGModel,
     pack_regimes,
 )
-from CITNP.models.regime_axis_full.attention import TwoStageRegimeAttentionLayer
+from CITNP.models.encoders.regime_axis_full.attention import (
+    TwoStageRegimeAttentionLayer,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_mixed_context_model import tiny_config

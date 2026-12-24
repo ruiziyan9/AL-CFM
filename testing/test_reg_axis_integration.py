@@ -10,7 +10,7 @@ import yaml  # type: ignore[import-untyped]
 from CITNP.datasets.create_mixed_regime_chunks import load_config
 from CITNP.evaluation.model_api import load_model
 from CITNP.experiments.mixed_train import build_trainer, parse_args
-from CITNP.models.regime_axis import RegimeAxisMixedContextMoGModel
+from CITNP.models.encoders.regime_axis import RegimeAxisMixedContextMoGModel
 
 CONFIGS = (
     Path(__file__).resolve().parents[1] / "CITNP" / "experiments" / "configs"

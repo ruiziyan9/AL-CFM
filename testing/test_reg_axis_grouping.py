@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from CITNP.models.regime_axis import group_regimes
+from CITNP.models.encoders.regime_axis import group_regimes
 
 
 def build_mask(specs, D=3, seed=0):

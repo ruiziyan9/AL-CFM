@@ -260,14 +260,14 @@ Python as `ALCFM_DATA_ROOT`):
 
 ```bash
 export DATASET_CONFIG=CITNP/experiments/configs/datasets/oracle_d3_iw_motif__v1.yaml
-SPLIT=train      sbatch CITNP/experiments/bmrc/generate_presimulated_data.sh
-SPLIT=validation sbatch CITNP/experiments/bmrc/generate_presimulated_data.sh
-SPLIT=test       sbatch CITNP/experiments/bmrc/generate_presimulated_data.sh
+SPLIT=train      sbatch scripts/slurm/bmrc/generate_data.sh
+SPLIT=validation sbatch scripts/slurm/bmrc/generate_data.sh
+SPLIT=test       sbatch scripts/slurm/bmrc/generate_data.sh
 DATASET_CONFIG=$DATASET_CONFIG MODEL_CFG=CITNP/experiments/configs/oracle_d3_model_m_extra_node_stats.yaml \
-    sbatch CITNP/experiments/bmrc/train.sh
+    sbatch scripts/slurm/bmrc/train.sh
 ```
 
-`generate_presimulated_data.sh` is a fixed-size CPU array (job `i` of `NUM_JOBS`
+`generate_data.sh` is a fixed-size CPU array (job `i` of `NUM_JOBS`
 writes chunk files `i, i + NUM_JOBS, ...`) and skips files that already exist,
 so resubmitting after a failure only fills the gaps. The writer refuses to add
 files to a directory whose `config.json` has other generation settings.
@@ -323,7 +323,7 @@ five-variable [`configs/oracle_d5_iw_a15.yaml`](configs/oracle_d5_iw_a15.yaml):
 ```bash
 SKIP_ORACLE_BANK=1 DATA_CFG=CITNP/experiments/configs/oracle_d5_iw_a15.yaml \
 MODEL_CFG=CITNP/experiments/configs/oracle_d3_model_m_layerwise_stats_shared.yaml \
-    sbatch CITNP/experiments/bmrc/train.sh
+    sbatch scripts/slurm/bmrc/train.sh
 ```
 
 ## Evaluating on the training prior: `kshot-prior`, with or without the oracle
