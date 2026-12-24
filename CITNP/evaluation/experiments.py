@@ -1526,61 +1526,177 @@ def run_scm_suite(
 
 
 # --------------------------------------------------------------------------- #
-# Gap to the Bayes oracle on a fixed bank
+# One-off BGe oracle evaluation on the validation dataset (matches val_loss)
 # --------------------------------------------------------------------------- #
-def _item_scores(model, item, device, normalise=True, zero_flags=False):
-    """Per query point of a bank item: log p_model(y | do(T = t), context) on
-    the RAW scale, the PIT value F_model(y), and exp(entropy) of the weights."""
-    mu, sd, logw = predict_mixture(
-        model, item["ctx_x"], item["ctx_int"], int(item["T"]), int(item["Y"]),
-        item["t"], device=device, zero_flags=zero_flags, normalise=normalise,
-    )  # fmt: skip
-    logp = mixture_logpdf(mu, sd, logw, item["y"])[0]
-    pit = mixture_cdf(mu, sd, logw, item["y"])[0]
-    eff = effective_components(logw)[0]
-    return logp.cpu().numpy(), pit.cpu().numpy(), eff.cpu().numpy()
-
-
-def run_bank_gap(
-    model: torch.nn.Module,
-    bank: list[dict],
+def evaluate_val_oracle(
+    val_ds,
+    data_cfg,
     *,
-    device,
+    prediction_head: str = "joint",
     normalise: bool = True,
-    flag_ablation: bool = True,
-) -> dict[str, float]:
-    """Excess NLL of the model over the exact oracle on the bank items
-    (`tasks.build_bank`), overall and per label, plus 50% / 90% interval
-    coverage, effective mixture components and, with flag_ablation, the
-    log-density gained from the intervention flags. Keys are the column names
-    of the training-time oracle_gap.csv. The model must be in eval mode."""
-    gaps: dict[str, list] = {}
-    pits: list[np.ndarray] = []
-    effs: list[np.ndarray] = []
-    flag_gain: list[float] = []
-    for it in bank:
-        lp, pit, eff = _item_scores(model, it, device, normalise)
-        gap = float(np.mean(it["oracle_logp"] - lp))  # nats per query point
-        for lab in it["labels"]:
-            gaps.setdefault(lab, []).append(gap)
-        pits.append(pit)
-        effs.append(eff)
-        if flag_ablation and it["n_int_T"] > 0:
-            lp0, _, _ = _item_scores(
-                model, it, device, normalise, zero_flags=True
-            )
-            flag_gain.append(float(np.mean(lp - lp0)))
+    mean_loss_across_samples: bool = True,
+    n_mc: int = 2000,
+    min_graph_prob: float = 1e-6,
+    base_seed: int = 0,
+    allow_unfiltered_oracle: bool = False,
+    graph_prior_cache: str | None = None,
+    log_graph_prior: dict | None = None,
+    max_batches: int | None = None,
+) -> dict:
+    """Compute the one-off exact BGe / NIG oracle validation loss on `val_ds`,
+    using the exact same per-task standardisation, deterministic marginal
+    outcome draw (for marginal heads) and reduction as `MixedContextTrainer`.
 
-    pit = np.concatenate(pits)
-    row = {f"oracle_gap/{k}": float(np.mean(v)) for k, v in sorted(gaps.items())}
-    row["calib/cover50"] = float(np.mean(np.abs(pit - 0.5) < 0.25))
-    row["calib/cover90"] = float(np.mean(np.abs(pit - 0.5) < 0.45))
-    row["mog/effective_components"] = float(np.mean(np.concatenate(effs)))
-    if flag_ablation:
-        row["flag/logp_gain"] = (
-            float(np.mean(flag_gain)) if flag_gain else float("nan")
+    Returns a JSON-serialisable dict with:
+    - `oracle_val_loss`: exact horizontal-line reference on the same scale as
+      `val_loss` (standardised joint NLL for `prediction_head == "joint"`,
+      standardised marginal NLL for `prediction_head == "marginal"`);
+    - `oracle_val_loss_raw`: unnormalised raw-scale NLL;
+    - metadata (`prediction_head`, `D`, `normalise`, `mean_loss_across_samples`,
+      `n_batches`, `n_tasks`, `n_groups`, `n_mc`, `allow_unfiltered_oracle`,
+      `seconds`).
+    """
+    import time
+
+    from CITNP.trainer.mixed_context_trainer import (
+        _eval_outcome_draw,
+        _normalisation_stats,
+    )
+
+    if prediction_head not in ("joint", "marginal"):
+        raise ValueError(
+            f"prediction_head must be 'joint' or 'marginal', got {prediction_head!r}"
         )
-    return row
+    require_exact_oracle(data_cfg)
+    lg_prior = oracle_prior(data_cfg, allow_unfiltered=allow_unfiltered_oracle)
+
+    t0 = time.perf_counter()
+    oracles: dict[int, LinGaussOracle] = {}
+    batch_losses_std: list[float] = []
+    batch_losses_raw: list[float] = []
+    n_tasks = 0
+    n_groups = 0
+    dims_seen: set[int] = set()
+
+    for b_idx, batch in enumerate(val_ds):
+        if max_batches is not None and b_idx >= max_batches:
+            break
+        ctx_x = batch["ctx_x"]  # [B, Nc, D]
+        ctx_int = batch["ctx_int"]  # [B, Nc, D]
+        qry_x = batch["qry_x"]  # [B, Nq, D]
+        qry_int = batch["qry_int"]  # [B, Nq, D]
+        qry_group = batch["qry_group"]  # [B, Nq]
+        meta = batch["meta"]
+
+        B, _, D = ctx_x.shape
+        if D > 5:
+            raise ValueError(
+                f"evaluate_val_oracle exact oracle supports D <= 5, got D={D}"
+            )
+        dims_seen.add(int(D))
+        if D not in oracles:
+            gp = log_graph_prior
+            if gp is None:
+                n_gp = resolve_graph_prior_samples(D)
+                if D >= 5:
+                    gp = rao_blackwell_graph_prior(
+                        data_cfg, n=n_gp, num_nodes=D, cache_path=graph_prior_cache
+                    )
+                else:
+                    gp = empirical_graph_prior(data_cfg, n=n_gp, num_nodes=D)
+            oracles[D] = LinGaussOracle(D, log_graph_prior=gp, prior=lg_prior)
+
+        orc = oracles[D]
+        oracle_budget = "total" if D >= 5 else "per_dag"
+        G = int(qry_group.max()) + 1
+        Nq_g = qry_x.shape[1] // G
+        qx = qry_x.view(B, G, Nq_g, D)
+        qi = qry_int.view(B, G, Nq_g, D)
+        T_mat = qi[:, :, 0].float().argmax(-1)  # [B, G]
+
+        if normalise:
+            _, std = _normalisation_stats(ctx_x, ctx_int)
+            log_std = std.double().log().numpy()  # [B, D]
+        else:
+            log_std = np.zeros((B, D), dtype=np.float64)
+
+        ctx_x_np = ctx_x.double().numpy()
+        ctx_int_np = ctx_int.bool().numpy()
+        qx_np = qx.double().numpy()
+
+        elem_std: list[float] = []
+        elem_raw: list[float] = []
+        for b in range(B):
+            orc.fit(ctx_x_np[b], ctx_int_np[b])
+            cache: dict = {}
+            task_seed = int(base_seed + n_tasks)
+            for g_i in range(G):
+                T = int(T_mat[b, g_i])
+                t_vals = qx_np[b, g_i, :, T]
+                if prediction_head == "joint":
+                    lp_raw = orc.joint_logpdf(
+                        T,
+                        t_vals,
+                        qx_np[b, g_i],
+                        n_mc=n_mc,
+                        min_graph_prob=min_graph_prob,
+                        seed=task_seed,
+                        param_cache=cache,
+                        budget=oracle_budget,
+                    )
+                    log_jac = float(
+                        sum(log_std[b, j] for j in range(D) if j != T)
+                    )
+                else:
+                    r = _eval_outcome_draw(meta[b]["seed_key"], g_i, D - 1)
+                    Y = r + (1 if r >= T else 0)
+                    lp_raw = orc.logpdf(
+                        T,
+                        Y,
+                        t_vals,
+                        qx_np[b, g_i, :, Y],
+                        n_mc=n_mc,
+                        min_graph_prob=min_graph_prob,
+                        seed=task_seed,
+                        param_cache=cache,
+                        budget=oracle_budget,
+                    )
+                    log_jac = float(log_std[b, Y])
+                lp_std = lp_raw + log_jac
+                if mean_loss_across_samples:
+                    elem_std.append(float(-lp_std.mean()))
+                    elem_raw.append(float(-lp_raw.mean()))
+                else:
+                    elem_std.append(float(-lp_std.sum()))
+                    elem_raw.append(float(-lp_raw.sum()))
+                n_groups += 1
+            n_tasks += 1
+        batch_losses_std.append(float(np.mean(elem_std)))
+        batch_losses_raw.append(float(np.mean(elem_raw)))
+        if (b_idx + 1) % 5 == 0:
+            print(
+                f"[val-oracle] batch {b_idx + 1}: "
+                f"oracle_val_loss={np.mean(batch_losses_std):.4f} "
+                f"({n_tasks} tasks, {time.perf_counter() - t0:.1f}s)",
+                flush=True,
+            )
+
+    if not batch_losses_std:
+        raise ValueError("val_ds yielded zero batches")
+    return {
+        "oracle_val_loss": float(np.mean(batch_losses_std)),
+        "oracle_val_loss_raw": float(np.mean(batch_losses_raw)),
+        "prediction_head": prediction_head,
+        "D": sorted(dims_seen),
+        "normalise": bool(normalise),
+        "mean_loss_across_samples": bool(mean_loss_across_samples),
+        "n_batches": len(batch_losses_std),
+        "n_tasks": n_tasks,
+        "n_groups": n_groups,
+        "n_mc": int(n_mc),
+        "allow_unfiltered_oracle": bool(allow_unfiltered_oracle),
+        "seconds": float(time.perf_counter() - t0),
+    }
 
 
 # --------------------------------------------------------------------------- #

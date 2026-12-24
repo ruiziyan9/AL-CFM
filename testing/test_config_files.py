@@ -91,7 +91,7 @@ def _python_dry_run(
         "--model_config", str(model_config),
         "--results_path", str(tmp_path / "out"),
         "--auto_resume",
-        "--auto_oracle_bank",
+        "--val_oracle",
         "--dry_run",
         *(extra_args or []),
     ]
@@ -325,28 +325,24 @@ def test_python_dry_run_aborts_on_cycle_and_missing_parent(tmp_path, capsys):
 
 @needs_bash
 @pytest.mark.parametrize("cluster", ["bmrc", "arc"])
-def test_skip_oracle_bank_trains_without_a_bank(tmp_path, cluster):
-    result = _train_script_dry_run(
-        tmp_path, cluster, CHILD, MODEL_CONFIG, {"SKIP_ORACLE_BANK": "1"}
+def test_val_oracle_is_opt_in_and_forwarded(tmp_path, cluster):
+    default_res = _train_script_dry_run(tmp_path, cluster, CHILD, MODEL_CONFIG)
+    assert default_res.returncode == 0, default_res.stderr
+    assert "--val_oracle" not in default_res.stdout
+    assert "--train_config CITNP/experiments/configs/train/default.yaml" in default_res.stdout
+    assert "CITNP.experiments.mixed_train" in default_res.stdout
+
+    enabled = _train_script_dry_run(
+        tmp_path,
+        cluster,
+        PARENT,
+        MODEL_CONFIG,
+        {"VAL_ORACLE": "1", "ALLOW_UNFILTERED_ORACLE": "1"},
     )
-    assert result.returncode == 0, result.stderr
-    assert "--auto_oracle_bank" not in result.stdout
-    assert "--train_config CITNP/experiments/configs/train/default.yaml" in result.stdout
-    assert "CITNP.experiments.mixed_train" in result.stdout
-
-
-@needs_bash
-@pytest.mark.parametrize("cluster", ["bmrc", "arc"])
-def test_oracle_bank_is_used_unless_skipped(tmp_path, cluster):
-    unset = _train_script_dry_run(tmp_path, cluster, PARENT, MODEL_CONFIG)
-    assert unset.returncode == 0, unset.stderr
-    assert "--auto_oracle_bank" in unset.stdout
-    assert "--auto_resume" in unset.stdout
-
-    zero = _train_script_dry_run(
-        tmp_path, cluster, PARENT, MODEL_CONFIG, {"SKIP_ORACLE_BANK": "0"}
-    )
-    assert zero.returncode == 0 and zero.stdout == unset.stdout
+    assert enabled.returncode == 0, enabled.stderr
+    assert "--val_oracle" in enabled.stdout
+    assert "--allow_unfiltered_oracle" in enabled.stdout
+    assert "--auto_resume" in enabled.stdout
 
 
 @needs_bash

@@ -93,6 +93,7 @@ from CITNP.models.registry import (
     INTERVENTION_ENCODINGS,
     build_model_config,
     is_layerwise_class,
+    resolve_model_class,
 )
 from CITNP.models.scale_conditioning import SCALE_CONDITIONING_OPTIONS
 
@@ -104,7 +105,7 @@ from CITNP.trainer.callbacks import (
     WandbLoggingCallback,
 )
 from CITNP.trainer.mixed_context_trainer import MixedContextTrainer
-from CITNP.trainer.monitor_callbacks import OracleGapCallback, TrainStatsCallback
+from CITNP.trainer.monitor_callbacks import TrainStatsCallback, ValStatsCallback
 from CITNP.utils.config_files import (
     config_file_chain,
     config_fingerprint,
@@ -210,7 +211,6 @@ TRAIN_KEYS = (
     "seed",
     "normalise",
     "same_numregimes_per_batch",
-    "oracle_every",
 )
 
 # Run-level data options (how tasks are batched; not part of the prior or of
@@ -394,23 +394,35 @@ def parse_args(argv=None) -> argparse.Namespace:
         "and BF16 Tensor Cores on Ampere/Hopper GPUs",
     )
     extra.add_argument(
-        "--oracle_bank",
-        default=None,
-        help="pickle from `python -m CITNP.evaluation bank`; enables OracleGapCallback",
-    )
-    extra.add_argument("--oracle_every", type=int, default=2500)
-    extra.add_argument(
-        "--auto_oracle_bank",
+        "--val_oracle",
         action="store_true",
-        help="resolve the oracle bank path under <results_path>/banks/ by "
-        "data-config fingerprint and build it atomically if missing "
-        "(ignored when --oracle_bank is given)",
+        help="compute the one-off BGe oracle validation loss on val_ds once "
+        "(cached under <results_path>/val_oracle/) and record it as a "
+        "horizontal reference line on the validation loss curve",
     )
     extra.add_argument(
-        "--bank_args",
-        default="",
-        help="extra arguments forwarded to `CITNP.evaluation bank` when "
-        "--auto_oracle_bank builds a missing bank",
+        "--val_oracle_file",
+        default=None,
+        help="path to a precomputed oracle_val.json from "
+        "`python -m CITNP.evaluation val-oracle`",
+    )
+    extra.add_argument(
+        "--val_oracle_n_mc",
+        type=int,
+        default=2000,
+        help="MC parameter draws per task for --val_oracle (default: 2000)",
+    )
+    extra.add_argument(
+        "--val_oracle_max_batches",
+        type=int,
+        default=None,
+        help="optional cap on validation batches scored by --val_oracle",
+    )
+    extra.add_argument(
+        "--allow_unfiltered_oracle",
+        action="store_true",
+        help="with --val_oracle: allow running the unfiltered conjugate BGe "
+        "oracle as a reference baseline on scm_filter data configs",
     )
     extra.add_argument(
         "--auto_resume",
@@ -548,7 +560,7 @@ def _compute_run_hashes(
 
 
 def prepare_managed_run(args: argparse.Namespace) -> bool:
-    """Handle --auto_resume, --auto_oracle_bank and --dry_run.
+    """Handle --auto_resume, --val_oracle and --dry_run.
 
     Returns True when --dry_run was requested (caller should exit without
     starting training), False otherwise.
@@ -601,14 +613,36 @@ def prepare_managed_run(args: argparse.Namespace) -> bool:
         else:
             record_hashes = True
 
-    bank_path: Path | None = None
-    if args.auto_oracle_bank and not args.oracle_bank:
-        bank_path = (
-            results_path
-            / "banks"
-            / f"{Path(args.data_config).stem}__{data_hash}.pkl"
+    val_oracle_path: Path | None = None
+    _vo_cls, _ = resolve_model_class(
+        getattr(args, "intervention_encoding", None),
+        getattr(args, "model_class", None),
+        getattr(args, "prediction_head", None),
+    )
+    val_oracle_head = getattr(_vo_cls, "prediction_head", "marginal")
+    if args.val_oracle and not args.val_oracle_file:
+        head_tag = val_oracle_head
+        mb_tag = (
+            f"_mb{args.val_oracle_max_batches}"
+            if args.val_oracle_max_batches is not None
+            else ""
         )
-        args.oracle_bank = str(bank_path)
+        ds_tag = (
+            f"__ds_{Path(args.dataset_config).stem}"
+            if args.dataset_config
+            else ""
+        )
+        norm_tag = "" if args.normalise else "_raw"
+        val_oracle_path = (
+            results_path
+            / "val_oracle"
+            / (
+                f"{Path(args.data_config).stem}__{data_hash}{ds_tag}__{head_tag}"
+                f"__b{args.batch_size}_v{args.val_iterations}_s{args.seed}"
+                f"_mc{args.val_oracle_n_mc}{mb_tag}{norm_tag}.json"
+            )
+        )
+        args.val_oracle_file = str(val_oracle_path)
 
     if args.dry_run:
         print("# DRY RUN: nothing is built or launched")
@@ -625,19 +659,22 @@ def prepare_managed_run(args: argparse.Namespace) -> bool:
         if args.dataset_config:
             print(f"DATASET_CONFIG={args.dataset_config}")
             print(f"train split config.json fingerprint: {train_data_fp}")
-        if args.oracle_bank:
-            print(f"BANK={args.oracle_bank}")
-            if Path(args.oracle_bank).is_file():
-                print("# bank exists: not rebuilt")
-            elif args.auto_oracle_bank:
-                extra_bank = f" {args.bank_args}" if args.bank_args else ""
+        if args.val_oracle_file:
+            print(f"VAL_ORACLE={args.val_oracle_file}")
+            if Path(args.val_oracle_file).is_file():
+                print("# val oracle exists: reused as horizontal val_loss baseline")
+            elif args.val_oracle:
                 print(
-                    "# bank missing: will build first with "
-                    f"`python -m CITNP.evaluation bank --data_config "
-                    f"{args.data_config} --out {args.oracle_bank}{extra_bank}`"
+                    "# val oracle missing: will compute once with "
+                    f"`python -m CITNP.evaluation val-oracle --data_config "
+                    f"{args.data_config} --prediction_head {val_oracle_head} "
+                    f"--batch_size {args.batch_size} --val_iterations {args.val_iterations} "
+                    f"--seed {args.seed} --n_mc {args.val_oracle_n_mc}"
+                    + (" --allow_unfiltered_oracle" if args.allow_unfiltered_oracle else "")
+                    + f" --out {args.val_oracle_file}`"
                 )
         else:
-            print("# oracle bank: skipped")
+            print("# val oracle: skipped")
         if args.resume_full and record_hashes:
             print(
                 f"# resume: yes, --force_resume (hashes written to {hashes_file})"
@@ -666,21 +703,46 @@ def prepare_managed_run(args: argparse.Namespace) -> bool:
             f"{args.dataset_config}; generate it first with generate_data.sh"
         )
 
-    if bank_path is not None and not bank_path.is_file():
+    if val_oracle_path is not None and not val_oracle_path.is_file():
         from CITNP.evaluation.__main__ import main as eval_main
 
-        bank_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_bank = bank_path.with_name(f"{bank_path.name}.tmp.{os.getpid()}")
-        bank_argv = [
-            "bank",
+        val_oracle_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_vo = val_oracle_path.with_name(
+            f"{val_oracle_path.name}.tmp.{os.getpid()}"
+        )
+        vo_argv = [
+            "val-oracle",
             "--data_config",
             str(args.data_config),
+            "--prediction_head",
+            val_oracle_head,
+            "--batch_size",
+            str(args.batch_size),
+            "--val_iterations",
+            str(args.val_iterations),
+            "--seed",
+            str(args.seed),
+            "--n_mc",
+            str(args.val_oracle_n_mc),
             "--out",
-            str(tmp_bank),
-            *shlex.split(args.bank_args or ""),
+            str(tmp_vo),
         ]
-        eval_main(bank_argv)
-        os.replace(tmp_bank, bank_path)
+        if not args.normalise:
+            vo_argv.append("--no_normalise")
+        if not getattr(args, "mean_loss_across_samples", True):
+            vo_argv.append("--sum_loss_across_samples")
+        if args.same_numregimes_per_batch:
+            vo_argv.append("--same_numregimes_per_batch")
+        if args.dataset_config:
+            vo_argv.extend(["--dataset_config", str(args.dataset_config)])
+            if args.data_root:
+                vo_argv.extend(["--data_root", str(args.data_root)])
+        if args.val_oracle_max_batches is not None:
+            vo_argv.extend(["--max_batches", str(args.val_oracle_max_batches)])
+        if args.allow_unfiltered_oracle:
+            vo_argv.append("--allow_unfiltered_oracle")
+        eval_main(vo_argv)
+        os.replace(tmp_vo, val_oracle_path)
 
     if record_hashes:
         hashes_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1150,11 +1212,8 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
         TrainStatsCallback(
             every=args.log_step, clip_val=trainingconfig.gradient_clip_val
         ),
+        ValStatsCallback(args.val_oracle_file),
     ]
-    if args.oracle_bank:
-        callbacks.append(
-            OracleGapCallback(args.oracle_bank, every=args.oracle_every)
-        )
 
     trainer = MixedContextTrainer(
         train_dataset=train_ds,
@@ -1184,7 +1243,7 @@ def main(args: argparse.Namespace):
     apply_model_config(args)
     if args.debug:
         args = overwrite_debug_args(args)
-    if args.auto_resume or args.auto_oracle_bank or args.dry_run:
+    if args.auto_resume or args.val_oracle or args.dry_run:
         if prepare_managed_run(args):
             return None, None
     if args.run_name is None:

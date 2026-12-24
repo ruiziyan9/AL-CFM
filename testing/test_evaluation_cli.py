@@ -34,14 +34,19 @@ def test_plot_kshot_from_csv(tmp_path):
 
 
 def test_plot_monitoring(tmp_path):
+    import json
+
     from CITNP.evaluation.__main__ import main
 
     run = tmp_path / "run_a"
     run.mkdir()
-    (run / "oracle_gap.csv").write_text(
-        "step,oracle_gap/all,calib/cover90,flag/logp_gain\n0,0.5,0.8,0.1\n10,0.3,0.9,0.2\n"
+    (run / "val_stats.csv").write_text(
+        "step,epoch,val_loss,oracle_val_loss\n10,0,5.2,3.4\n20,1,4.1,3.4\n"
     )
-    (run / "train_stats.csv").write_text("step,train/loss_mean\n10,1.0\n20,0.8\n")
+    (run / "oracle_val.json").write_text(json.dumps({"oracle_val_loss": 3.4}))
+    (run / "train_stats.csv").write_text(
+        "step,train/loss_mean,train/clip_frac,train/data_wait_frac\n10,1.0,0.1,0.05\n20,0.8,0.0,0.02\n"
+    )
     out = tmp_path / "monitoring.png"
     main(["plot-monitoring", str(run), "--out", str(out)])
     assert out.stat().st_size > 0

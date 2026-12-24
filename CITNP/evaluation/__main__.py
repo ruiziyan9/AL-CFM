@@ -15,7 +15,9 @@
            [--example_file model.yaml] --out kshot_example.csv
     python -m CITNP.evaluation scm-suite --ckpt ... --model_config ... \
            --data_config ... --out suite.csv
-    python -m CITNP.evaluation bank --data_config ... --out bank.pkl
+    python -m CITNP.evaluation val-oracle --data_config ... \
+           [--prediction_head joint|marginal] [--batch_size 64] \
+           [--val_iterations 50] [--seed 0] --out oracle_val.json
     python -m CITNP.evaluation calibrate --data_config ... --n_tasks 2000 \
            [--n_mc 1000] [--compare_mc] --out calib.csv   # oracle SBC: PIT + MEC posterior
     python -m CITNP.evaluation plot-kshot kshot.csv     # all k-shot figures, no GPU
@@ -51,9 +53,8 @@ correlation error, against the exact joint of the linear-Gaussian truth (no
 oracle). Joint models only; `kshot-prior` scores their marginals as usual.
 
 See CITNP.evaluation.experiments for what `kshot`, `kshot-prior`,
-`kshot-prior-joint`, `scm-suite` and `probe-flag` compute,
-CITNP.evaluation.tasks.build_bank for the bank and CITNP.evaluation.plots for
-the figures.
+`kshot-prior-joint`, `scm-suite`, `val-oracle` and `probe-flag` compute,
+and CITNP.evaluation.plots for the figures.
 """
 
 import argparse
@@ -294,18 +295,30 @@ def _suite_parser(p: argparse.ArgumentParser) -> None:
     )
 
 
-def _bank_parser(p: argparse.ArgumentParser) -> None:
+def _val_oracle_parser(p: argparse.ArgumentParser) -> None:
     p.add_argument("--data_config", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--per_bucket", type=int, default=150)
+    p.add_argument("--out", required=True, help="Output JSON path (e.g. oracle_val.json)")
     p.add_argument(
-        "--num_variables",
-        type=int,
-        default=None,
-        help="D (default: max num_variables in --data_config)",
+        "--prediction_head",
+        choices=["joint", "marginal"],
+        default="joint",
+        help="Match joint or marginal validation loss (default: joint)",
     )
+    p.add_argument("--batch_size", type=int, default=64)
+    p.add_argument("--val_iterations", type=int, default=50)
+    p.add_argument("--seed", type=int, default=0)
     p.add_argument("--n_mc", type=int, default=2000)
-    p.add_argument("--seed", type=int, default=4242)
+    p.add_argument("--min_graph_prob", type=float, default=1e-6)
+    p.add_argument("--max_batches", type=int, default=None,
+                   help="Optional cap on number of validation batches")
+    p.add_argument("--no_normalise", action="store_true",
+                   help="Skip per-task standardisation (only if trained with --normalise false)")
+    p.add_argument("--sum_loss_across_samples", action="store_true",
+                   help="Sum over query rows instead of averaging (only if mean_loss_across_samples is false)")
+    p.add_argument("--same_numregimes_per_batch", action="store_true")
+    p.add_argument("--dataset_config", default=None,
+                   help="Optional presimulated dataset YAML (uses its validation split)")
+    p.add_argument("--data_root", default=None)
     p.add_argument(
         "--allow_unfiltered_oracle",
         action="store_true",
@@ -1046,37 +1059,84 @@ def _run_suite(a: argparse.Namespace) -> None:
     print(f"\nwrote {a.out}")
 
 
-def _run_bank(a: argparse.Namespace) -> None:
-    import pickle
-    from collections import Counter
-
-    import numpy as np
+def _run_val_oracle(a: argparse.Namespace) -> None:
+    import json
+    from pathlib import Path
 
     from CITNP.datasets.create_mixed_regime_chunks import load_config
-    from CITNP.evaluation.tasks import build_bank
+    from CITNP.datasets.mixed_regime_generator import (
+        MixedRegimeChunkDataset,
+        MixedRegimeTaskDataset,
+    )
+    from CITNP.evaluation.experiments import evaluate_val_oracle
 
     cfg = load_config(a.data_config)
-    items = build_bank(
-        cfg,
-        per_bucket=a.per_bucket,
-        D=a.num_variables,
-        base_seed=a.seed,
-        n_mc=a.n_mc,
-        allow_unfiltered_oracle=a.allow_unfiltered_oracle,
-        graph_prior_cache=a.graph_prior_cache,
-    )
-    with open(a.out, "wb") as f:
-        pickle.dump(
-            {"items": items, "data_config": a.data_config, "seed": a.seed}, f
+    if a.dataset_config:
+        from CITNP.datasets.dataset_config import (
+            load_presimulated_dataset_config,
+            resolve_data_root,
+            split_directory,
         )
 
-    labels = Counter(lab for it in items for lab in it["labels"])
-    print(f"\nwrote {len(items)} questions to {a.out}")
-    for lab, n in sorted(labels.items()):
-        nll = np.mean(
-            [-it["oracle_logp"].mean() for it in items if lab in it["labels"]]
+        ds_cfg = load_presimulated_dataset_config(a.dataset_config)
+        if "validation" in ds_cfg.splits:
+            val_dir = split_directory(
+                ds_cfg, "validation", resolve_data_root(a.data_root)
+            )
+            val_ds = MixedRegimeChunkDataset(
+                str(val_dir),
+                a.batch_size,
+                shuffle=False,
+                seed=a.seed,
+                num_workers=0,
+                same_numregimes_per_batch=a.same_numregimes_per_batch,
+            )
+        else:
+            val_ds = MixedRegimeTaskDataset(
+                cfg,
+                a.batch_size,
+                base_seed=a.seed,
+                split="val",
+                iterations_per_epoch=a.val_iterations,
+                same_numregimes_per_batch=a.same_numregimes_per_batch,
+            )
+    else:
+        val_ds = MixedRegimeTaskDataset(
+            cfg,
+            a.batch_size,
+            base_seed=a.seed,
+            split="val",
+            iterations_per_epoch=a.val_iterations,
+            same_numregimes_per_batch=a.same_numregimes_per_batch,
         )
-        print(f"  {lab:14s} n={n:4d}  oracle NLL {nll:.4f}")
+
+    res = evaluate_val_oracle(
+        val_ds,
+        cfg,
+        prediction_head=a.prediction_head,
+        normalise=not a.no_normalise,
+        mean_loss_across_samples=not a.sum_loss_across_samples,
+        n_mc=a.n_mc,
+        min_graph_prob=a.min_graph_prob,
+        base_seed=a.seed,
+        allow_unfiltered_oracle=a.allow_unfiltered_oracle,
+        graph_prior_cache=a.graph_prior_cache,
+        max_batches=a.max_batches,
+    )
+    res["data_config"] = str(a.data_config)
+    res["batch_size"] = int(a.batch_size)
+    res["val_iterations"] = int(a.val_iterations)
+    res["seed"] = int(a.seed)
+    out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(res, indent=2) + "\n")
+    print(
+        f"\nwrote {out_path}\n"
+        f"  prediction_head      = {res['prediction_head']}\n"
+        f"  oracle_val_loss      = {res['oracle_val_loss']:.6f}  (matches val_loss)\n"
+        f"  oracle_val_loss_raw  = {res['oracle_val_loss_raw']:.6f}\n"
+        f"  tasks / groups       = {res['n_tasks']} / {res['n_groups']} ({res['seconds']:.1f}s)"
+    )
 
 
 def _plot_probe(csv_path: str) -> None:
@@ -1153,7 +1213,10 @@ COMMANDS = {
         _suite_parser,
         "fixed SCMs x context designs vs truth and oracle",
     ),
-    "bank": (_bank_parser, "build the fixed oracle bank used during training"),
+    "val-oracle": (
+        _val_oracle_parser,
+        "one-off BGe oracle baseline on the validation dataset (matches val_loss)",
+    ),
     "calibrate": (
         _calibrate_parser,
         "oracle simulation-based calibration: PIT and MEC posterior",
@@ -1169,7 +1232,7 @@ COMMANDS = {
     ),
     "plot-monitoring": (
         _plot_monitoring_parser,
-        "figures from oracle_gap / train_stats CSVs",
+        "figures from val_stats / oracle_val / train_stats in run directories",
     ),
     "probe-flag": (
         _probe_flag_parser,
@@ -1198,8 +1261,8 @@ def main(argv: list[str] | None = None) -> None:
         _run_kshot_example(a, parsers["kshot-example"])
     elif a.command == "scm-suite":
         _run_suite(a)
-    elif a.command == "bank":
-        _run_bank(a)
+    elif a.command == "val-oracle":
+        _run_val_oracle(a)
     elif a.command == "calibrate":
         from CITNP.evaluation.oracle_calibration import run
 
@@ -1230,7 +1293,7 @@ kshot_cli = _command("kshot")
 kshot_prior_cli = _command("kshot-prior")
 kshot_prior_joint_cli = _command("kshot-prior-joint")
 scm_suite_cli = _command("scm-suite")
-bank_cli = _command("bank")
+val_oracle_cli = _command("val-oracle")
 plot_kshot_cli = _command("plot-kshot")
 plot_monitoring_cli = _command("plot-monitoring")
 probe_flag_cli = _command("probe-flag")

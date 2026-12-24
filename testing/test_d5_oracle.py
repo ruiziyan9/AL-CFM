@@ -738,3 +738,130 @@ def test_eval_multi_regime_end_to_end_marginal_and_joint(tmp_path, prediction_he
     assert meta["is_iw_compatible"] is True
     assert len(meta["items"]) == len(df)
 
+
+# --------------------------------------------------------------------------- #
+# 7. Exact val-oracle vs JointMixtureGaussianLoss scale/Jacobian identity
+# --------------------------------------------------------------------------- #
+def test_joint_logpdf_matches_joint_mixture_gaussian_loss_on_standardized_scale():
+    """LinGaussOracle.joint_logpdf(T, t, x_raw) + sum_{j!=T} log(std_j) must
+    equal -JointMixtureGaussianLoss on standardised x_std = (x_raw - mean) / std
+    to machine precision, proving oracle_val_loss sits on the exact val_loss scale."""
+    from CITNP.utils.loss import JointMixtureGaussianLoss
+    from CITNP.utils.outputs import JointModelOutput
+
+    D = 5
+    T = 2
+    rng = np.random.default_rng(77)
+    B = np.zeros((D, D))
+    B[0, 1], B[1, 2], B[2, 3], B[2, 4], B[3, 4] = 0.8, -0.6, 1.1, -0.5, 0.7
+    scm = LinearSCM(B, np.array([0.4, 0.5, 0.3, 0.4, 0.35]))
+    x_ctx, m_ctx = scm.sample(40, None, None, rng)
+    t_vals = rng.normal(0.0, 1.5, size=8)
+    x_qry, _ = scm.sample(8, T, t_vals, rng)
+
+    prior = LinearGaussianPrior.iw(0.75)
+    orc = LinGaussOracle(D, prior=prior).fit(x_ctx, m_ctx)
+
+    # 1. Oracle joint_logpdf + Jacobian shift
+    mean = np.array([0.3, -0.4, 0.1, 0.7, -0.2], dtype=np.float64)
+    std = np.array([1.2, 0.8, 1.5, 0.9, 1.3], dtype=np.float64)
+    lp_raw = orc.joint_logpdf(
+        T, t_vals, x_qry, n_mc=30, min_graph_prob=1e-4, seed=5, budget="total"
+    )
+    log_jac = float(sum(np.log(std[j]) for j in range(D) if j != T))
+    oracle_std_nll = float(-(lp_raw + log_jac).mean())
+
+    # 2. Same mixture converted to standardised scale & scored by JointMixtureGaussianLoss
+    lw, slopes, covs = orc.joint_components(
+        T, n_mc=30, min_graph_prob=1e-4, seed=5, budget="total"
+    )
+    lw = lw - logsumexp(lw)
+    M = len(lw)
+    Nq = len(t_vals)
+    # Standardised component means: (slopes[m] * t_n - mean) / std
+    mu_std = (
+        slopes[None, :, :] * t_vals[:, None, None] - mean[None, None, :]
+    ) / std[None, None, :]  # [Nq, M, D]
+    # Standardised covariance: diag(1/std) @ covs[m] @ diag(1/std)
+    inv_s = 1.0 / std
+    cov_std = covs * (inv_s[None, :, None] * inv_s[None, None, :])  # [M, D, D]
+    # Represent exact PSD submatrix via Cholesky factor F (with diag=0 on non-T)
+    other = [j for j in range(D) if j != T]
+    factor = np.zeros((M, D, D), dtype=np.float64)
+    diag = np.zeros((M, D), dtype=np.float64)
+    cov_sub = cov_std[:, other, :][:, :, other].copy()
+    L_sub = np.linalg.cholesky(cov_sub)
+    for ii, oi in enumerate(other):
+        for jj, oj in enumerate(other):
+            factor[:, oi, jj] = L_sub[:, ii, jj]
+    diag[:, T] = 1.0  # dummy; padded out by intervened_mask
+
+    mask_t = torch.zeros((1, D), dtype=torch.bool)
+    mask_t[0, T] = True
+    out = JointModelOutput(
+        component_mean=torch.as_tensor(mu_std, dtype=torch.float64)[None],
+        covariance_factor=torch.as_tensor(factor, dtype=torch.float64)[None, None].expand(1, Nq, M, D, D),
+        covariance_diagonal=torch.as_tensor(diag, dtype=torch.float64)[None, None].expand(1, Nq, M, D),
+        mixture_logits=torch.as_tensor(lw, dtype=torch.float64)[None, None].expand(1, Nq, M),
+        intervened_mask=mask_t,
+    )
+    x_qry_std = torch.as_tensor((x_qry - mean[None, :]) / std[None, :], dtype=torch.float64)[None]
+    loss_fn = JointMixtureGaussianLoss(mean_loss_across_samples=True, reduce="mean")
+    loss_val = float(loss_fn.calculate_loss(out, x_qry_std).item())
+
+    assert oracle_std_nll == pytest.approx(loss_val, rel=1e-10, abs=1e-10)
+
+
+def test_val_oracle_cli_d5_filtered_and_mixed_train_horizontal_line(tmp_path):
+    """End-to-end check:
+    1) `python -m CITNP.evaluation val-oracle` on oracle_d5_iw_a075_sc_filter.yaml
+       with --allow_unfiltered_oracle produces finite joint oracle_val_loss.
+    2) `mixed_train --val_oracle` writes val_stats.csv + oracle_val.json and
+       `plot-monitoring` renders monitoring.png with the horizontal reference line."""
+    from CITNP.evaluation.__main__ import main as eval_main
+    from CITNP.experiments.mixed_train import main as train_main, parse_args
+
+    # 1. One-off D=5 filtered joint val-oracle CLI
+    d5_json = tmp_path / "d5_oracle_val.json"
+    eval_main([
+        "val-oracle",
+        "--data_config", str(REPO_ROOT / "CITNP/experiments/configs/oracle_d5_iw_a075_sc_filter.yaml"),
+        "--prediction_head", "joint",
+        "--batch_size", "2",
+        "--val_iterations", "1",
+        "--seed", "0",
+        "--n_mc", "50",
+        "--allow_unfiltered_oracle",
+        "--out", str(d5_json),
+    ])
+    d5_res = json.loads(d5_json.read_text())
+    assert d5_res["prediction_head"] == "joint"
+    assert d5_res["D"] == [5]
+    assert d5_res["n_tasks"] == 2
+    assert np.isfinite(d5_res["oracle_val_loss"])
+
+    # 2. Training run with --val_oracle writes val_stats.csv + oracle_val.json
+    configs = REPO_ROOT / "CITNP/experiments/configs"
+    args = parse_args([
+        "--data_config", str(REPO_ROOT / "testing/fixtures/oracle_d3.yaml"),
+        "--model_config", str(configs / "smoke_d3_model.yaml"),
+        "--train_config", str(configs / "train/smoke.yaml"),
+        "--no_wandb",
+        "--results_path", str(tmp_path),
+        "--run_name", "val_oracle_smoke",
+        "--val_oracle",
+        "--val_oracle_n_mc", "30",
+    ])
+    train_main(args)
+    run_dir = tmp_path / "results" / "val_oracle_smoke"
+    ov_data = json.loads((run_dir / "oracle_val.json").read_text())
+    assert np.isfinite(ov_data["oracle_val_loss"])
+    vdf = pd.read_csv(run_dir / "val_stats.csv")
+    assert {"step", "epoch", "val_loss"} <= set(vdf.columns)
+    assert len(vdf) >= 1 and np.isfinite(vdf["val_loss"]).all()
+
+    out_png = tmp_path / "monitoring.png"
+    eval_main(["plot-monitoring", str(run_dir), "--out", str(out_png)])
+    assert out_png.stat().st_size > 0
+
+

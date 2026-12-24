@@ -208,20 +208,29 @@ def test_run_scm_suite_direct(model):
     assert df.loc[0, "model"] == pytest.approx(expected, rel=1e-12)
 
 
-@pytest.mark.parametrize("flag_ablation", [True, False])
-def test_run_bank_gap_columns(model, scm, flag_ablation):
-    from CITNP.evaluation.experiments import run_bank_gap
+@pytest.mark.parametrize("prediction_head", ["joint", "marginal"])
+def test_evaluate_val_oracle_runs(prediction_head):
+    from CITNP.datasets.create_mixed_regime_chunks import load_config
+    from CITNP.datasets.mixed_regime_generator import MixedRegimeTaskDataset
+    from CITNP.evaluation.experiments import evaluate_val_oracle
 
-    row = run_bank_gap(
-        model, _bank(scm), device="cpu", flag_ablation=flag_ablation
+    data_cfg = load_config(str(REPO / "testing/fixtures/oracle_d3.yaml"))
+    val_ds = MixedRegimeTaskDataset(
+        data_cfg, batch_size=2, base_seed=0, split="val", iterations_per_epoch=2
     )
-    expected = [
-        "oracle_gap/all", "oracle_gap/nT=0", "oracle_gap/nT=1-10",
-        "calib/cover50", "calib/cover90", "mog/effective_components",
-    ] + (["flag/logp_gain"] if flag_ablation else [])  # fmt: skip
-    assert list(row) == expected
-    assert all(np.isfinite(v) for v in row.values())
-    assert 0.0 <= row["calib/cover50"] <= row["calib/cover90"] <= 1.0
+    res = evaluate_val_oracle(
+        val_ds,
+        data_cfg,
+        prediction_head=prediction_head,
+        n_mc=20,
+        log_graph_prior={
+            tasks.dag_key(g): -np.log(25) for g in all_dags(3)
+        },
+    )
+    assert res["prediction_head"] == prediction_head
+    assert res["n_tasks"] == 4
+    assert np.isfinite(res["oracle_val_loss"])
+    assert np.isfinite(res["oracle_val_loss_raw"])
 
 
 def test_load_model_class_from_yaml(tmp_path):

@@ -6,7 +6,7 @@ All cluster logic is unified here:
 - `common/*.sh` — shared job logic (identical across clusters; zero hyperparameter drift).
 - `{arc,bmrc}/*.sh` — thin `#SBATCH` wrappers selecting cluster partition, account, and log paths.
 
-Training hyperparameters live in `CITNP/experiments/configs/train/*.yaml` (`default.yaml`, `bs64_muon.yaml`, `smoke.yaml`). Config fingerprinting, resume verification (`--auto_resume`), and atomic oracle-bank creation (`--auto_oracle_bank`) run inside `CITNP/experiments/mixed_train.py`.
+Training hyperparameters live in `CITNP/experiments/configs/train/*.yaml` (`default.yaml`, `bs64_muon.yaml`, `smoke.yaml`). Config fingerprinting, resume verification (`--auto_resume`), and the one-off BGe validation oracle baseline (`--val_oracle`) run inside `CITNP/experiments/mixed_train.py`.
 
 ## Examples (replace `arc` with `bmrc` as needed)
 
@@ -21,7 +21,7 @@ MODEL_CFG=CITNP/experiments/configs/oracle_d3_model_m_layerwise_stats_shared.yam
 DATA_CFG=CITNP/experiments/configs/oracle_d5_iw_a075_sc_filter.yaml \
 MODEL_CFG=CITNP/experiments/configs/oracle_d5_model_l_layerwise_stats_shared_joint.yaml \
 TRAIN_CFG=CITNP/experiments/configs/train/bs64_muon.yaml \
-SKIP_ORACLE_BANK=1 \
+VAL_ORACLE=1 ALLOW_UNFILTERED_ORACLE=1 \
     sbatch --gres=gpu:h100:1 --time=04:00:00 scripts/slurm/arc/train.sh
 
 # Dry run on a login node (no GPU or conda needed):

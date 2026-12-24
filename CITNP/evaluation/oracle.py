@@ -753,6 +753,35 @@ class LinGaussOracle:
         )
         return logsumexp(lp + log_w[None], axis=1)
 
+    def joint_logpdf(
+        self, T: int, t: np.ndarray, x: np.ndarray, **kw
+    ) -> np.ndarray:
+        """log p(x_{i, -T} | do(X_T = t_i), data) for paired arrays t [N] and
+        x [N, d] (raw scale), matching JointMixtureGaussianLoss over the d - 1
+        non-intervened variables."""
+        log_w, slopes, covs = self.joint_components(T, **kw)
+        log_w = log_w - logsumexp(log_w)
+        other = [j for j in range(self.d) if j != T]
+        dim = len(other)
+        t_arr = np.asarray(t, dtype=np.float64)
+        x_sub = np.asarray(x, dtype=np.float64)[:, other]  # [N, dim]
+        sl_sub = slopes[:, other]  # [M, dim]
+        cov_sub = covs[:, other, :][:, :, other].copy()  # [M, dim, dim]
+        # Small diagonal floor for numerical Cholesky stability
+        idx = np.arange(dim)
+        cov_sub[:, idx, idx] = np.maximum(cov_sub[:, idx, idx], 1e-12)
+        L = np.linalg.cholesky(cov_sub)  # [M, dim, dim]
+        logdet = 2.0 * np.log(np.diagonal(L, axis1=-2, axis2=-1)).sum(axis=-1)  # [M]
+        # Residuals: [M, dim, N] = x_sub^T [1, dim, N] - sl_sub[:, :, None] * t_arr[None, None, :]
+        diff = x_sub.T[None, :, :] - sl_sub[:, :, None] * t_arr[None, None, :]
+        z = np.linalg.solve(L, diff)  # [M, dim, N]
+        quad = (z * z).sum(axis=1)  # [M, N]
+        lp = (
+            -0.5 * (dim * np.log(2.0 * np.pi) + logdet[:, None] + quad)
+            + log_w[:, None]
+        )
+        return logsumexp(lp, axis=0)  # [N]
+
 
 # --------------------------------------------------------------------------- #
 # Known-truth SCMs

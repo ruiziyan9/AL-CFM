@@ -2,8 +2,8 @@
 #
 # All hyperparameters live in TRAIN_CFG (default:
 # CITNP/experiments/configs/train/default.yaml). Config fingerprinting,
-# resume-guard verification and atomic oracle-bank building live in
-# CITNP/experiments/mixed_train.py (--auto_resume, --auto_oracle_bank).
+# resume-guard verification and one-off validation oracle baseline live in
+# CITNP/experiments/mixed_train.py (--auto_resume, --val_oracle).
 #
 # Required env vars:
 #   MODEL_CFG       model YAML (e.g. CITNP/experiments/configs/oracle_d5_model_l_layerwise_stats_shared_joint.yaml)
@@ -17,8 +17,9 @@
 #   SEED            override train_config seed
 #   WANDB_ENABLED   1 (default) or 0 (--no_wandb)
 #   SAME_NUMREGIMES_PER_BATCH=1  pass --same_numregimes_per_batch
-#   SKIP_ORACLE_BANK=1  do not build or pass an oracle bank (needed for D > 5)
-#   BANK_ARGS       extra args for `CITNP.evaluation bank`
+#   VAL_ORACLE=1    compute/cache the one-off BGe oracle val_loss baseline
+#                   (horizontal reference line on the validation loss curve)
+#   ALLOW_UNFILTERED_ORACLE=1  with VAL_ORACLE=1, allow unfiltered BGe oracle on scm_filter configs
 #   FORCE_RESUME=1  allow resuming a legacy checkpoint without run_hashes
 #   EXTRA_ARGS      additional mixed_train.py flags (appended last)
 #   DRY_RUN=1       print resolved command and exit (no module/conda/GPU)
@@ -37,8 +38,8 @@ EPOCHS=${EPOCHS:-}
 SEED=${SEED:-}
 WANDB_ENABLED=${WANDB_ENABLED:-1}
 SAME_NUMREGIMES_PER_BATCH=${SAME_NUMREGIMES_PER_BATCH:-0}
-SKIP_ORACLE_BANK=${SKIP_ORACLE_BANK:-0}
-BANK_ARGS=${BANK_ARGS:-}
+VAL_ORACLE=${VAL_ORACLE:-0}
+ALLOW_UNFILTERED_ORACLE=${ALLOW_UNFILTERED_ORACLE:-0}
 FORCE_RESUME=${FORCE_RESUME:-0}
 EXTRA_ARGS=${EXTRA_ARGS:-}
 DRY_RUN=${DRY_RUN:-0}
@@ -58,10 +59,8 @@ if [ -n "$EPOCHS" ]; then CMD+=(--epochs "$EPOCHS"); fi
 if [ -n "$SEED" ]; then CMD+=(--seed "$SEED"); fi
 if [ "$WANDB_ENABLED" = 0 ]; then CMD+=(--no_wandb); fi
 if [ "$SAME_NUMREGIMES_PER_BATCH" = 1 ]; then CMD+=(--same_numregimes_per_batch); fi
-if [ "$SKIP_ORACLE_BANK" != 1 ]; then
-  CMD+=(--auto_oracle_bank)
-  if [ -n "$BANK_ARGS" ]; then CMD+=(--bank_args "$BANK_ARGS"); fi
-fi
+if [ "$VAL_ORACLE" = 1 ]; then CMD+=(--val_oracle); fi
+if [ "$ALLOW_UNFILTERED_ORACLE" = 1 ]; then CMD+=(--allow_unfiltered_oracle); fi
 if [ "$FORCE_RESUME" = 1 ]; then CMD+=(--force_resume); fi
 CMD+=(${EXTRA[@]+"${EXTRA[@]}"})
 

@@ -1,27 +1,23 @@
 """
 Training monitors for the mixed-context model.
 
-- TrainStatsCallback: every `every` steps, the window's mean loss, mean / max
-  gradient norm before clipping, fraction of clipped steps, learning rate,
-  steps per second and the fraction of wall time spent waiting for data.
-- OracleGapCallback: every `every` steps, the model's excess NLL over the exact
-  Bayes oracle on a fixed bank (`python -m CITNP.evaluation bank`), overall and
-  per slice, plus calibration (50% / 90% interval coverage), the effective
-  number of mixture components, and the log-density gained from the
-  intervened-cell flags (flags on vs all-False).
-
-Both append rows to a CSV in the run directory (so results survive a Colab
-disconnect on Drive) and log to W&B when a W&B run is active.
+- TrainStatsCallback: every `every` steps, logs the window's mean loss, mean /
+  max gradient norm before clipping, fraction of clipped steps, learning rate,
+  steps per second and the fraction of wall time spent waiting for data to
+  `train_stats.csv` (and W&B when active).
+- ValStatsCallback: on every validation pass, appends `step, epoch, val_loss`
+  (and the one-off `oracle_val_loss` baseline when available) to `val_stats.csv`
+  and logs `val/oracle_val_loss` to W&B so it renders as a horizontal reference
+  line on the validation loss curve.
 """
 
 import csv
-import pickle
+import json
 import time
 from pathlib import Path
 
 import numpy as np
 
-from CITNP.evaluation.experiments import run_bank_gap
 from CITNP.trainer.callbacks import Callback
 
 try:
@@ -105,50 +101,61 @@ class TrainStatsCallback(Callback):
 
 
 # --------------------------------------------------------------------------- #
-# Gap to the Bayes oracle
+# Validation loss & one-off BGe oracle reference point
 # --------------------------------------------------------------------------- #
-class OracleGapCallback(Callback):
-    def __init__(
-        self, bank_path: str, every: int = 2500, flag_ablation: bool = True
-    ):
-        self.bank_path = bank_path
-        self.every = every
-        self.flag_ablation = flag_ablation
+class ValStatsCallback(Callback):
+    """Records `val_loss` per validation pass to `val_stats.csv` and, when a
+    one-off `oracle_val.json` baseline is given, logs `val/oracle_val_loss`
+    once at the final step (as a single reference point in W&B and
+    `oracle_val.json` in the run directory)."""
+
+    def __init__(self, oracle_val_path: str | Path | None = None):
+        self.oracle_val_path = (
+            Path(oracle_val_path) if oracle_val_path is not None else None
+        )
+        self.oracle_val_loss: float | None = None
+        self.last_val_loss: float | None = None
 
     def on_train_begin(self, trainer):
-        with open(self.bank_path, "rb") as f:
-            self.items = pickle.load(f)["items"]
-        self.path = Path(trainer.loggingconfig.save_dir) / "oracle_gap.csv"
-        self._evaluate(trainer)  # step-0 baseline
+        save_dir = Path(trainer.loggingconfig.save_dir)
+        self.path = save_dir / "val_stats.csv"
+        src = self.oracle_val_path or (save_dir / "oracle_val.json")
+        if src.is_file():
+            data = json.loads(src.read_text())
+            if "oracle_val_loss" in data:
+                self.oracle_val_loss = float(data["oracle_val_loss"])
+                dest = save_dir / "oracle_val.json"
+                if src.resolve() != dest.resolve():
+                    dest.write_text(json.dumps(data, indent=2) + "\n")
+                print(
+                    f"[val-oracle] one-off BGe val_loss = "
+                    f"{self.oracle_val_loss:.4f} (from {src})"
+                )
 
-    def on_batch_end(self, trainer, batch_idx, batch_logs):
-        if trainer.global_step % self.every == 0:
-            self._evaluate(trainer)
+    def on_validation_end(self, trainer, validation_logs):
+        val_loss = validation_logs.get("val_loss")
+        if val_loss is None:
+            return
+        self.last_val_loss = float(val_loss)
+        row = {
+            "epoch": int(trainer.current_epoch),
+            "val_loss": self.last_val_loss,
+        }
+        new = not self.path.exists()
+        with open(self.path, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["step", *row])
+            if new:
+                w.writeheader()
+            w.writerow({"step": int(trainer.global_step), **row})
 
     def on_train_end(self, trainer):
-        if trainer.global_step % self.every != 0:
-            self._evaluate(trainer)
-
-    def _evaluate(self, trainer):
-        t0 = time.perf_counter()
-        model = trainer.model
-        was_training = model.training
-        model.eval()
-        try:
-            row = run_bank_gap(
-                model,
-                self.items,
-                device=trainer.device,
-                normalise=getattr(trainer, "normalise", True),
-                flag_ablation=self.flag_ablation,
-            )
-        finally:
-            if was_training:
-                model.train()
-        _log_row(row, self.path, trainer.global_step)
-        print(
-            f"[oracle] step {trainer.global_step}: gap all {row['oracle_gap/all']:.4f}"
-            f" | nT=1-10 {row.get('oracle_gap/nT=1-10', float('nan')):.4f}"
-            f" | cover90 {row['calib/cover90']:.2f}"
-            f" ({time.perf_counter() - t0:.0f}s)"
-        )
+        if self.oracle_val_loss is None:
+            return
+        if wandb is not None and wandb.run is not None:
+            log_data = {"val/oracle_val_loss": self.oracle_val_loss}
+            if self.last_val_loss is not None:
+                log_data["val/oracle_val_gap"] = (
+                    self.last_val_loss - self.oracle_val_loss
+                )
+            wandb.log(log_data, step=int(trainer.global_step))
+            wandb.run.summary["val/oracle_val_loss"] = self.oracle_val_loss

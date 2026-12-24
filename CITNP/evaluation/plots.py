@@ -753,51 +753,95 @@ def plot_kshot_example_all(csv_path: str, designs=None) -> None:
 # --------------------------------------------------------------------------- #
 # Training monitoring
 # --------------------------------------------------------------------------- #
-GAP_PANELS = [
-    ("oracle_gap/all", "excess NLL: all"),
-    ("oracle_gap/nT=0", "excess NLL: no do-rows on T"),
-    ("oracle_gap/nT=1-10", "excess NLL: 1-10 do-rows on T"),
-    ("oracle_gap/nT=11+", "excess NLL: 11+ do-rows on T"),
-]
-OTHER_PANELS = [
-    ("oracle", "calib/cover90", "90% interval coverage (target 0.9)"),
-    ("oracle", "flag/logp_gain", "log-density gained from flags"),
-    ("oracle", "mog/effective_components", "effective mixture components"),
-    ("train", "train/loss_mean", "training loss"),
-    ("train", "train/clip_frac", "fraction of clipped steps"),
-    ("train", "train/data_wait_frac", "fraction of time waiting for data"),
-]
-
-
 def _read_if_exists(path: Path) -> pd.DataFrame | None:
     return pd.read_csv(path) if path.exists() else None
 
 
+def _read_json_if_exists(path: Path) -> dict | None:
+    import json
+
+    return json.loads(path.read_text()) if path.exists() else None
+
+
 def plot_monitoring(run_dirs: list[str], out: str = "monitoring.png") -> None:
-    """oracle_gap.csv and train_stats.csv of one or more runs against step."""
+    """Plot validation loss (with a horizontal line for the one-off BGe
+    `oracle_val_loss` from `oracle_val.json` when present) alongside
+    `train_stats.csv` metrics against training step."""
     runs = {}
     for d in map(Path, run_dirs):
         runs[d.name] = {
-            "oracle": _read_if_exists(d / "oracle_gap.csv"),
+            "val": _read_if_exists(d / "val_stats.csv"),
+            "oracle_val": _read_json_if_exists(d / "oracle_val.json"),
             "train": _read_if_exists(d / "train_stats.csv"),
         }
 
-    panels = [("oracle", k, t) for k, t in GAP_PANELS] + OTHER_PANELS
-    fig, axes = plt.subplots(3, 4, figsize=(18, 11))
-    for ax, (src, key, title) in zip(axes.flat, panels):
+    fig, axes = plt.subplots(2, 2, figsize=(13, 8.5))
+
+    # Panel 1: Validation loss + one-off BGe oracle point at the final step
+    ax = axes[0, 0]
+    oracle_points_drawn: set[tuple[float, float]] = set()
+    max_step = 0.0
+    for name, r in runs.items():
+        vdf = r["val"]
+        if vdf is not None and "val_loss" in vdf and len(vdf) > 0:
+            ax.plot(vdf["step"], vdf["val_loss"], "-o", ms=3, label=name)
+            max_step = max(max_step, float(vdf["step"].iloc[-1]))
+    for name, r in runs.items():
+        vdf = r["val"]
+        ov = r["oracle_val"]
+        ov_val = (
+            float(ov["oracle_val_loss"])
+            if ov is not None and "oracle_val_loss" in ov
+            else (
+                float(vdf["oracle_val_loss"].dropna().iloc[0])
+                if vdf is not None
+                and "oracle_val_loss" in vdf
+                and vdf["oracle_val_loss"].notna().any()
+                else None
+            )
+        )
+        if ov_val is not None:
+            x_pt = (
+                float(vdf["step"].iloc[-1])
+                if vdf is not None and len(vdf) > 0
+                else max_step
+            )
+            key = (x_pt, round(ov_val, 6))
+            if key not in oracle_points_drawn:
+                oracle_points_drawn.add(key)
+                ax.scatter(
+                    [x_pt],
+                    [ov_val],
+                    marker="*",
+                    s=150,
+                    color="k",
+                    zorder=5,
+                    label=f"BGe oracle ({ov_val:.4f})",
+                )
+    ax.set_title("Validation loss vs. BGe oracle", fontsize=10.5)
+    ax.set_xlabel("step")
+    ax.set_ylabel("val_loss (NLL)")
+    ax.grid(True, alpha=0.25)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=8)
+
+    # Panels 2-4: Training statistics
+    train_panels = [
+        (axes[0, 1], "train/loss_mean", "Training loss"),
+        (axes[1, 0], "train/clip_frac", "Fraction of clipped steps"),
+        (axes[1, 1], "train/data_wait_frac", "Fraction of time waiting for data"),
+    ]
+    for ax_t, key, title in train_panels:
         for name, r in runs.items():
-            df = r[src]
-            if df is not None and key in df:
-                ax.plot(df["step"], df[key], label=name)
-        if key.startswith("oracle_gap"):
-            ax.axhline(0, color="k", lw=0.6)
-        if key == "calib/cover90":
-            ax.axhline(0.9, color="k", lw=0.6, ls="--")
-        ax.set_title(title, fontsize=10)
-        ax.set_xlabel("step")
-    for ax in axes.flat[len(panels) :]:
-        ax.axis("off")
-    axes.flat[0].legend(fontsize=8)
+            tdf = r["train"]
+            if tdf is not None and key in tdf:
+                ax_t.plot(tdf["step"], tdf[key], label=name)
+        ax_t.set_title(title, fontsize=10.5)
+        ax_t.set_xlabel("step")
+        ax_t.grid(True, alpha=0.25)
+        if ax_t.get_legend_handles_labels()[0]:
+            ax_t.legend(fontsize=8)
+
     _save(fig, out, dpi=120)
     print(f"wrote {out}")
 

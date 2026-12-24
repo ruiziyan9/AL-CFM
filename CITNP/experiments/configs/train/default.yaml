@@ -15,5 +15,4 @@ val_iterations: 50
 test_iterations: 50
 num_workers: 4
 log_step: 500
-oracle_every: 2500
 seed: 0

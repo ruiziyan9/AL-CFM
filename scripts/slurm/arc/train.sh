@@ -5,7 +5,7 @@
 #   DATA_CFG=CITNP/experiments/configs/oracle_d5_iw_a075_sc_filter.yaml \
 #   MODEL_CFG=CITNP/experiments/configs/oracle_d5_model_l_layerwise_stats_shared_joint.yaml \
 #   TRAIN_CFG=CITNP/experiments/configs/train/bs64_muon.yaml \
-#   SKIP_ORACLE_BANK=1 \
+#   VAL_ORACLE=1 ALLOW_UNFILTERED_ORACLE=1 \
 #       sbatch --gres=gpu:h100:1 --time=04:00:00 scripts/slurm/arc/train.sh
 #
 #SBATCH --job-name=alcfm_train

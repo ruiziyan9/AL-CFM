@@ -682,7 +682,7 @@ def resolve_graph_prior_samples(D: int, n: int | None = None) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# Fixed oracle bank
+# Calibration buckets & exact-oracle preconditions
 # --------------------------------------------------------------------------- #
 BUCKETS = ("nT=0", "nT=1-10", "nT=11+")
 
@@ -699,7 +699,7 @@ def require_exact_oracle(cfg) -> None:
     family with normalise: false."""
     if not is_linear_gaussian(cfg.function_generator) or cfg.normalise:
         raise ValueError(
-            "oracle bank needs a linear-Gaussian family with normalise: false"
+            "exact oracle needs a linear-Gaussian family with normalise: false"
         )
 
 
@@ -716,126 +716,8 @@ def oracle_prior(
     if not allow_unfiltered and getattr(cfg, "scm_filter", None) is not None:
         raise ValueError(
             "the exact oracle assumes the unfiltered prior; this data config "
-            "has scm_filter, which the oracle does not model (skip the oracle: "
-            "SKIP_ORACLE_BANK=1, --no_oracle / with_oracle=False; or pass "
-            "allow_unfiltered=True / --allow_unfiltered_oracle to use the "
-            "unfiltered oracle as a reference baseline)"
+            "has scm_filter, which the oracle does not model (skip the oracle, "
+            "or pass allow_unfiltered=True / --allow_unfiltered_oracle to use "
+            "the unfiltered oracle as a reference baseline)"
         )
     return LinearGaussianPrior.from_config(cfg)
-
-
-def build_bank(
-    cfg,
-    per_bucket: int = 150,
-    D: int | None = None,
-    base_seed: int = 4242,
-    n_mc: int = 2000,
-    max_tasks: int = 100_000,
-    *,
-    allow_unfiltered_oracle: bool = False,
-    graph_prior_cache: str | Path | None = None,
-) -> list[dict]:
-    """Return a list of question dicts; `per_bucket` questions (T) per bucket,
-    each expanded over all D - 1 outcomes Y != T.
-
-    When `D` is None, uses `max(cfg.num_variables)`. For `D >= 5`, uses the
-    Rao-Blackwellized graph prior (`rao_blackwell_graph_prior`) and `budget="total"`.
-    """
-    from CITNP.datasets.mixed_regime_generator import (
-        SOURCE_ADHOC,
-        generate_task,
-        make_key,
-    )
-
-    if D is None:
-        D = max(int(d) for d in cfg.num_variables)
-    if D > 5:
-        raise ValueError(
-            f"build_bank exact oracle supports D <= 5, got D={D} "
-            "(skip the oracle bank with SKIP_ORACLE_BANK=1)"
-        )
-    require_exact_oracle(cfg)
-    lg_prior = oracle_prior(cfg, allow_unfiltered=allow_unfiltered_oracle)
-    if D >= 5:
-        prior = rao_blackwell_graph_prior(
-            cfg,
-            n=resolve_graph_prior_samples(D),
-            num_nodes=D,
-            cache_path=graph_prior_cache,
-        )
-    else:
-        prior = empirical_graph_prior(cfg, num_nodes=D)
-    oracle_budget = "total" if D >= 5 else "per_dag"
-    orc = LinGaussOracle(D, log_graph_prior=prior, prior=lg_prior)
-    counts = {b: 0 for b in BUCKETS}
-    items = []
-    t0 = time.time()
-    for i in range(max_tasks):
-        if all(c >= per_bucket for c in counts.values()):
-            break
-        # SOURCE_ADHOC keys never collide with training / val / test streams.
-        task = generate_task(
-            cfg, make_key(SOURCE_ADHOC, 0, base_seed, i), num_variables=D
-        )
-        ctx_x = task.ctx_x.astype(np.float64)
-        ctx_int = task.ctx_int.astype(bool)
-        qx = task.qry_x.astype(np.float64)
-        qi = task.qry_int.astype(bool)
-        # Grouped mode: each query row intervenes on exactly one variable.
-        treatments = sorted({int(np.argmax(r)) for r in qi})
-
-        todo = []
-        for T in treatments:
-            n_T = int(ctx_int[:, T].sum())
-            b = n_int_bucket(n_T)
-            if counts[b] < per_bucket:
-                todo.append((T, b, n_T))
-        if not todo:
-            continue
-
-        orc.fit(ctx_x, ctx_int)
-        cache: dict = {}
-        K = int(task.meta["K"])
-        has_obs = bool(task.meta["has_obs"])
-        for T, b, n_T in todo:
-            rows = qi[:, T]
-            t = qx[rows, T]
-            for Y in range(D):
-                if Y == T:
-                    continue
-                y = qx[rows, Y]
-                items.append(
-                    dict(
-                        ctx_x=task.ctx_x.astype(np.float32),
-                        ctx_int=ctx_int,
-                        T=T,
-                        Y=Y,
-                        t=t.astype(np.float32),
-                        y=y.astype(np.float32),
-                        oracle_logp=orc.logpdf(
-                            T,
-                            Y,
-                            t,
-                            y,
-                            n_mc=n_mc,
-                            seed=i,
-                            budget=oracle_budget,
-                            param_cache=cache,
-                        ),
-                        n_int_T=n_T,
-                        labels=[
-                            "all",
-                            b,
-                            f"K={'2+' if K >= 2 else K}",
-                            f"has_obs={has_obs}",
-                        ],
-                    )
-                )
-            counts[b] += 1
-        if i % 200 == 0:
-            print(f"task {i}: {counts}  ({time.time() - t0:.0f}s)")
-    else:
-        print(
-            f"WARNING: hit max_tasks={max_tasks} before filling quotas: {counts}"
-        )
-    return items
