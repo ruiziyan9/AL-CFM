@@ -183,6 +183,8 @@ CONFIG_FIELD_DEFAULTS: dict[str, Any] = {
     "heldout_treatment_prob": 0.0,
     "heldout_other_regimes": [2, 4],
     "heldout_rows_per_regime": [10, 75],
+    "p_clustered_do": 0.0,
+    "clustered_do_batch_size": [2, 6],
 }
 
 
@@ -197,17 +199,24 @@ HELDOUT_TREATMENT_FIELDS = (
     "heldout_other_regimes",
     "heldout_rows_per_regime",
 )
+CLUSTERED_DO_FIELDS = (
+    "p_clustered_do",
+    "clustered_do_batch_size",
+)
 
 
 def config_mapping(cfg: "MixedRegimeConfig") -> dict:
-    """`dataclasses.asdict(cfg)` for writing to a file. The held-out-treatment
-    fields are left out when heldout_treatment_prob is 0, so a config that
-    does not use the option is written exactly as before the option existed
-    and code from before it can still read the file; `with_config_defaults`
-    restores them on reading."""
+    """`dataclasses.asdict(cfg)` for writing to a file. Optional-feature
+    fields are left out when disabled (0), so a config that does not use the
+    option is written exactly as before the option existed and code from before
+    it can still read the file; `with_config_defaults` restores them on
+    reading."""
     out = dataclasses.asdict(cfg)
     if not cfg.heldout_treatment_prob:
         for name in HELDOUT_TREATMENT_FIELDS:
+            out.pop(name)
+    if not cfg.p_clustered_do:
+        for name in CLUSTERED_DO_FIELDS:
             out.pop(name)
     return out
 
@@ -366,6 +375,15 @@ class MixedRegimeConfig:
     heldout_treatment_prob: float = 0.0
     heldout_other_regimes: tuple[int, int] = (2, 4)
     heldout_rows_per_regime: tuple[int, int] = (10, 75)
+    # Clustered/repeated context do-values (to match batched AL acquisitions):
+    # with this probability per task, each interventional context regime is
+    # partitioned into batches of size ~ U{clustered_do_batch_size} drawn around
+    # distinct batch centres with small within-batch Gaussian jitter (e.g.,
+    # 5 rows around do(X1=4), 4 rows around do(X1=-5), 3 rows around do(X4=5)),
+    # with 30% weight on boundary-like centres inside the task's do_dist support.
+    # 0.0 (the default) makes no extra draw, preserving existing tasks verbatim.
+    p_clustered_do: float = 0.0
+    clustered_do_batch_size: tuple[int, int] = (2, 6)
 
     def __post_init__(self):
         """Validate the config and normalise types after JSON/YAML loading."""
@@ -498,6 +516,23 @@ class MixedRegimeConfig:
         if self.qry_mode == "grouped":
             self._validate_grouped()
         self._validate_heldout_treatment()
+        self._validate_clustered_do()
+
+    def _validate_clustered_do(self) -> None:
+        """Checks of the clustered-do fields."""
+        self.p_clustered_do = float(self.p_clustered_do)
+        self.clustered_do_batch_size = tuple(  # type: ignore[assignment]
+            int(v) for v in self.clustered_do_batch_size
+        )
+        if not 0.0 <= self.p_clustered_do <= 1.0:
+            raise ValueError("p_clustered_do must be in [0, 1]")
+        if len(self.clustered_do_batch_size) != 2:
+            raise ValueError("clustered_do_batch_size must be (lo, hi)")
+        lo, hi = self.clustered_do_batch_size
+        if not 2 <= lo <= hi:
+            raise ValueError(
+                "clustered_do_batch_size must be (lo, hi) with 2 <= lo <= hi"
+            )
 
     def _validate_heldout_treatment(self) -> None:
         """Checks of the held-out-treatment fields."""
@@ -1273,6 +1308,90 @@ def _sample_do_values(do_dist: dict, size: int) -> np.ndarray:
     raise ValueError(f"Unknown do_dist kind {do_dist['kind']}")
 
 
+def _partition_into_batches(
+    n_r: int, batch_range: tuple[int, int]
+) -> list[int]:
+    """Partition `n_r` rows into batch sizes in `[lo, hi]` (with `lo >= 2`).
+
+    Small regimes (`n_r <= lo + 1`, e.g. 3 rows) stay as one batch; larger
+    regimes (`n_r > hi`) always split into multiple repeated-value batches so
+    a large regime never collapses to a single constant do-value.
+    """
+    lo, hi = batch_range
+    if n_r <= lo:
+        return [n_r]
+    sizes: list[int] = []
+    rem = n_r
+    while rem > 0:
+        if rem <= lo:
+            if rem == 1 and sizes:
+                sizes[-1] += 1
+            else:
+                sizes.append(rem)
+            break
+        b = int(np.random.randint(lo, min(hi, rem) + 1))
+        if rem - b == 1:
+            if b > lo:
+                b -= 1
+            else:
+                b = rem
+        sizes.append(b)
+        rem -= b
+    return sizes
+
+
+def _sample_clustered_do_values(
+    do_dist: dict, n_r: int, batch_size_range: tuple[int, int]
+) -> np.ndarray:
+    """Draw `n_r` do-values grouped into noisy batches of size in [lo, hi].
+
+    Mimics batched active-learning acquisitions (e.g., 5 rows around do(X1=4),
+    4 rows around do(X1=-5), 3 rows around do(X4=5)): small regimes form one
+    cluster, while larger regimes split into multiple clusters rather than
+    collapsing to a single cluster. Each row gets small Gaussian jitter around
+    its batch centre (reflected at +-w for Uniform so values stay strictly
+    inside support without exact duplicates). With probability 0.3 per batch,
+    the centre is drawn near the boundary of `do_dist`; otherwise from `do_dist`.
+    """
+    sizes = _partition_into_batches(n_r, batch_size_range)
+    m = len(sizes)
+    centres = _sample_do_values(do_dist, m)
+    near_boundary = np.random.rand(m) < 0.3
+    if near_boundary.any():
+        k = int(near_boundary.sum())
+        signs = np.where(np.random.rand(k) < 0.5, -1.0, 1.0)
+        if do_dist["kind"] == "uniform":
+            w = float(do_dist["width"])
+            centres[near_boundary] = signs * np.random.uniform(
+                0.75 * w, w, size=k
+            )
+        elif do_dist["kind"] == "normal":
+            s = float(do_dist["scale"])
+            centres[near_boundary] = signs * np.random.uniform(
+                1.5 * s, 2.5 * s, size=k
+            )
+
+    if do_dist["kind"] == "uniform":
+        w = float(do_dist["width"])
+        sigmas = np.random.uniform(
+            min(0.05, 0.05 * w), min(0.25, 0.25 * w), size=m
+        )
+        vals = np.repeat(centres, sizes) + np.random.normal(
+            0.0, np.repeat(sigmas, sizes)
+        )
+        # Reflect any overshoot back inside [-w, w] (avoids exact boundary ties).
+        vals = np.where(vals > w, 2.0 * w - vals, vals)
+        vals = np.where(vals < -w, -2.0 * w - vals, vals)
+        vals = np.clip(vals, -w, w)
+    else:
+        s = float(do_dist["scale"])
+        sigmas = np.random.uniform(0.02 * s, 0.10 * s, size=m)
+        vals = np.repeat(centres, sizes) + np.random.normal(
+            0.0, np.repeat(sigmas, sizes)
+        )
+    return vals.astype(np.float64)
+
+
 def sample_do_values(
     do_dist: dict, size: int, rng: np.random.Generator
 ) -> np.ndarray:
@@ -1491,6 +1610,20 @@ def _generate_once(
             if v is not None:
                 for j in targets:
                     int_val[row : row + n_r, j] = v
+            row += n_r
+    # Clustered/repeated context do-values (AL-like batched regimes); skipped
+    # completely when p_clustered_do == 0 so no RNG draws occur.
+    if cfg.p_clustered_do > 0.0 and np.random.rand() < cfg.p_clustered_do:
+        row = n_ref
+        fixed_vals = design.regime_do_values or [None] * len(design.regime_targets)
+        for targets, n_r, v in zip(
+            design.regime_targets, design.regime_sizes, fixed_vals
+        ):
+            if targets and n_r > 0 and v is None:
+                for j in targets:
+                    int_val[row : row + n_r, j] = _sample_clustered_do_values(
+                        design.do_dist, n_r, cfg.clustered_do_batch_size
+                    )
             row += n_r
 
     # Per-node mechanism and standardisation constants, for diagnostics only

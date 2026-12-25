@@ -1,0 +1,44 @@
+# Optimized broad, diverse, and simple D=5 IW(alpha0=0.75) MEC-filtered
+# training prior for active learning (both Panel (a) and Panel (b)) and
+# multi-regime interventional inference.
+#
+# Single unified design sampler (zero heldout_* branching):
+#   - Graph prior (5 ER + 3 SF + 1 FC over degrees [5, 6, 7, 8, 9]):
+#     * Covers every edge count 4..10 with zero holes (11-24% each, only 11%
+#       complete FC DAGs) and 25,715 / 29,281 (87.8%) D=5 DAGs (~1.9x old P0).
+#     * Drops ER4 (61% obs-identifiable, 38% unrelated) while SF supplies
+#       connected 4-edge trees and 7-edge hubs, matching original P0's low
+#       obs-identifiability (~21-22% W2=0, ~73% MEC-ambiguous W2/sd >= 0.2).
+#     * Preserves balanced 5-class spread, ~5.3% pure mediation, ~1.4%
+#       front-door, and ~61% proper partial adjustment sets (1 <= |pa(T)| <= 2).
+#   - Regime count (k_max=5, p_k0=0.16, p_geom=0.0): exact uniform over
+#     K in {0, 1, 2, 3, 4, 5} (~16.7% each), covering both Panel (a) (up to
+#     K=5) and Panel (b) (K=0..4).
+#   - Query mix (qry_groups=[1], qry_type_probs=[0.05, 0.95, 0.0]): produces a
+#     nearly uniform 6-bucket mix (unseen K0..K4: 15-17% each; seen do(T):
+#     ~20% across K=1..5) while avoiding context duplication (~33% faster).
+#   - Context sizes (n_ctx_range=[64, 240], n_obs_min=48, dirichlet_alpha_range
+#     [0.3, 5.0]): covers AL budgets up to 50 (214 rows) and 17-regime K4 at
+#     n_reg=40 (224 rows), centers n_obs right on 64, and matches fixed-budget
+#     AL per-regime counts.
+#   - Do-values (p_wide_do=1.0, wide_do_range=[4.0, 6.0], p_clustered_do=0.3):
+#     100% flat Uniform U[-w, w], no Gaussian pile-up near 0, 100% in-support
+#     for AL [-6, 6]; 30% of tasks partition each interventional context regime
+#     into noisy clusters of 2-6 rows around distinct centres (sigma in
+#     [0.05, 0.25], with boundary emphasis) to match batched AL acquisitions.
+#
+# Train with VAL_ORACLE=0 (SKIP_ORACLE_BANK=1; exact oracle does not model filter).
+extends: oracle_d5_iw_a075_sc_filter.yaml
+graph_type: [ER, ER, ER, ER, ER, SF, SF, SF, FC]
+graph_degrees: {5: [5, 6, 7, 8, 9]}
+k_max: 5
+p_k0: 0.16
+p_geom: 0.0
+n_ctx_range: [64, 240]
+n_obs_min: 48
+dirichlet_alpha_range: [0.3, 5.0]
+p_wide_do: 1.0
+wide_do_range: [4.0, 6.0]
+p_clustered_do: 0.3
+qry_groups: [1]
+qry_type_probs: [0.05, 0.95, 0.0]
