@@ -1,29 +1,34 @@
-# Proposal P2: Posterior-preserving multi-non-T design upgrade on top of
-# oracle_d5_iw_a075_sc_filter.yaml (ideal for fine-tuning existing d5_iw075
-# checkpoints via --fine_tune_from, or training from scratch on the exact same
-# graph + IW(alpha0=0.75) MEC-filtered posterior).
+# Posterior-preserving multi-non-T fine-tune prior on top of
+# oracle_d5_iw_a075_sc_filter.yaml (with K0/K1 anti-forgetting anchors).
 #
 # By the Likelihood Principle, changing only the context/query design leaves
 # the Bayes-optimal posterior p(Y | do(T), D) 100% unchanged, so Exact BGe and
 # ABCI baselines remain directly comparable.
 #
-# Verified over N=1,500 simulated tasks vs oracle_d5_iw_a075_sc_filter.yaml:
-#   - Query groups with unseen T & K_other >= 2:          18.4% -> 57.9% (3.1x)
-#   - Query groups with unseen T & K_other >= 3:           9.7% -> 33.7% (3.5x)
-#   - Unseen T, K_other >= 2 & >= 15 rows/regime:         11.9% -> 55.4% (4.6x)
-#   - Golden (T, Y) pairs (unseen T, K>=2, sd<=1.5):      14.7% -> 46.1% (3.1x)
-#   - Golden + MEC-ambiguous (W2/sd >= 0.2):              11.0% -> 33.9% (3.1x)
-#   - Filter draws/SCM: ~183 (0% capped).
+# Design highlights:
+#   - heldout_treatment_prob: 0.85 with heldout_other_regimes [2, 4] and
+#     heldout_rows_per_regime [5, 75] covers early AL (5-15 rows), 17-regime
+#     eval (n_reg=40), and late AL (up to 75 rows) across K=2, 3, 4 non-T.
+#   - qry_groups: [1, 2] concentrates gradient on unseen held-out T (group 0)
+#     while group 1 preserves ~17% direct do(T) (seen) queries.
+#   - The 15% non-heldout slice uses p_k0=0.35 and p_geom=0.45 as an
+#     anti-forgetting anchor (~5% K=0 obs-only for AL Step 0, ~4-5% K=1
+#     single non-T for early AL).
+#   - n_ctx_range: [96, 360] centers n_obs near eval (64) while fitting
+#     64 + 4*74 = 360 rows at K=4.
+#   - p_wide_do: 0.40, wide_do_range [3.0, 6.5], do_scale_range [1.0, 3.5]
+#     matches the U[-6, 6] intervention and psi in [2, 5] query scales.
 #
-# Train/fine-tune with SKIP_ORACLE_BANK=1 (exact oracle does not model filter).
+# Fine-tune with --fine_tune_from and VAL_ORACLE=0 (SKIP_ORACLE_BANK=1).
 extends: oracle_d5_iw_a075_sc_filter.yaml
-heldout_treatment_prob: 0.65
+heldout_treatment_prob: 0.85
 heldout_other_regimes: [2, 4]
-heldout_rows_per_regime: [15, 75]
-n_ctx_range: [128, 384]
-p_k0: 0.10
-p_geom: 0.15
+heldout_rows_per_regime: [5, 75]
+n_ctx_range: [96, 360]
+p_k0: 0.35
+p_geom: 0.45
 qry_type_probs: [0.25, 0.70, 0.05]
 p_wide_do: 0.40
 wide_do_range: [3.0, 6.5]
 do_scale_range: [1.0, 3.5]
+qry_groups: [1, 2]
