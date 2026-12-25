@@ -236,6 +236,8 @@ def main():
     contexts = []
     for rec in meta["items"]:
         rid = rec["row_id"]
+        psi_key = "psi_{}".format(rid)
+        psi_val = npz[psi_key] if psi_key in npz.files else npz["psi"]
         contexts.append(
             dict(
                 row_id=rid,
@@ -246,7 +248,7 @@ def main():
                 ctx_x=npz["ctx_x_{}".format(rid)],
                 ctx_int=npz["ctx_int_{}".format(rid)],
                 adj=npz["adj_{}".format(rid)],
-                psi=npz["psi"],
+                psi=psi_val,
                 grid=npz["grid_{}".format(rid)],
                 mean_true=npz["mean_true_{}".format(rid)],
                 sd_true=npz["sd_true_{}".format(rid)],

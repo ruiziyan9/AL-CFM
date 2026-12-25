@@ -1,0 +1,36 @@
+# Selective benchmark M2: collider-shielded mediation chain (non-T intervenable).
+#
+# DAG (0-indexed, 5 edges — 100% supported in ER(5) of oracle_d5_iw_a075_sc_filter):
+#   X1 -> X0 -> X2,  X1 -> X3 <- X0,  X4 -> X3
+# Query: p(X2 | do(X1 = psi)), psi ~ U[2, 5] (non-zero mediated effect b_10 * b_02).
+#
+# Identifiability:
+# - V-structures X1 -> X3 <- X4 and X0 -> X3 <- X4 orient all edges into X3.
+# - MEC has 3 DAGs: {1->0->2 (non-zero), 0->1 & 0->2 (zero), 2->0->1 (zero)}.
+# - Under panel (b) (T = X1 not intervenable), ONLY do(X0) (mediator) distinguishes
+#   all 3 MEC DAGs; do(X2), do(X3), do(X4) and obs leave the ambiguity unresolved.
+name: benchmark_m2_mediation_non_t
+task_source:
+  kind: fixed_graph
+  num_variables: 5
+  edges: [[1, 0], [0, 2], [1, 3], [0, 3], [4, 3]]
+  num_tasks: 10
+  restarts_per_task: 3
+query:
+  treatment: 1
+  outcome: 2
+  treatment_range: [2.0, 5.0]
+  num_query_samples: 16
+initial_observational_rows: 64
+strategies: [expected_information_gain, random, observational]
+active_learning:
+  acquisition_budget: 25
+  rows_per_acquisition: 3
+  information_gain_objective: kl_divergence
+  intervenable_nodes: [0, 2, 3, 4]
+  include_observational_candidate: true
+  fixed_intervention_value: 0.0
+  random_value_range: [-6.0, 6.0]
+  value_domain: fixed_range
+  value_domain_fixed_range: [-6.0, 6.0]
+

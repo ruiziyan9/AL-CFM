@@ -4,6 +4,10 @@
         --ckpt RUN/checkpoint.pt --model_config RUN/resolved_model_config.yaml \\
         --data_config <data yaml> --experiment <experiment yaml> \\
         --out PREFIX [--seed 0] [--task_indices 0,1] [--restart_indices 0,1,2]
+    python -m causal_active_learning.integrations.citnp run-oracle \\
+        --data_config <data yaml> --experiment <experiment yaml> \\
+        --out PREFIX [--allow_unfiltered_oracle] [--strategies ...] \\
+        [--seed 0] [--task_indices 0,1] [--restart_indices 0,1,2]
     python -m causal_active_learning.integrations.citnp merge \\
         --inputs PREFIX_part1 PREFIX_part2 ... --out PREFIX
     python -m causal_active_learning.integrations.citnp plot-panels \\
@@ -140,6 +144,11 @@ def run_parser(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--device", default=None, help="default: cuda if available, else cpu"
     )
+    p.add_argument(
+        "--no_plots",
+        action="store_true",
+        help="skip per-part plots (useful for parallel shards before merge)",
+    )
     # ad hoc runs (without --experiment); default None = not given
     p.add_argument("--environment", choices=["example", "prior"], default=None)
     p.add_argument("--example_file", default=None)
@@ -179,6 +188,93 @@ def run_parser(p: argparse.ArgumentParser) -> None:
     p.add_argument("--random_value_range", default=None, help="low,high")
     p.add_argument("--grid_standardised_values", default=None)
     p.add_argument("--no_observational_candidate", action="store_true")
+
+
+def _add_loop_override_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--value_search",
+        default=None,
+        help="bayesian_optimisation, grid, or both comma-separated",
+    )
+    for name in INT_SETTINGS:
+        p.add_argument(f"--{name}", type=int, default=None)
+    for name in FLOAT_SETTINGS:
+        p.add_argument(f"--{name}", type=float, default=None)
+    for name, choices in CHOICE_SETTINGS.items():
+        p.add_argument(f"--{name}", choices=choices, default=None)
+    p.add_argument("--value_domain_fixed_range", default=None, help="low,high")
+    p.add_argument("--random_value_range", default=None, help="low,high")
+    p.add_argument("--grid_standardised_values", default=None)
+    p.add_argument("--no_observational_candidate", action="store_true")
+
+
+def run_oracle_parser(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--data_config", required=True)
+    p.add_argument(
+        "--experiment", required=True, help="experiment YAML (one setting)"
+    )
+    p.add_argument("--seed", type=int, default=0, help="experiment seed")
+    p.add_argument(
+        "--task_indices",
+        default=None,
+        help="comma-separated subset of the experiment's tasks",
+    )
+    p.add_argument(
+        "--restart_indices",
+        default=None,
+        help="comma-separated subset of the restarts",
+    )
+    p.add_argument(
+        "--strategies",
+        default=None,
+        help="optional comma-separated strategies (overrides experiment list)",
+    )
+    p.add_argument(
+        "--intervenable_nodes",
+        default=None,
+        help="comma-separated 0-based nodes (overrides experiment)",
+    )
+    p.add_argument(
+        "--surrogate_steps",
+        default="1",
+        help="steps whose GP posteriors are written",
+    )
+    p.add_argument(
+        "--allow_unfiltered_oracle",
+        action="store_true",
+        help="allow unfiltered conjugate BGe oracle on scm_filter configs",
+    )
+    p.add_argument(
+        "--graph_prior_samples",
+        type=int,
+        default=None,
+        help="raw graphs sampled for graph prior (default: 50000 RB for D=5)",
+    )
+    p.add_argument(
+        "--graph_prior_cache",
+        default=None,
+        help="optional pickle cache path for D >= 5 Rao-Blackwellized graph prior",
+    )
+    p.add_argument("--num_mc_samples", type=int, default=512)
+    p.add_argument("--eval_num_mc_samples", type=int, default=2048)
+    p.add_argument(
+        "--num_mixture_components",
+        type=int,
+        default=32,
+        help="sorted moment-matched components (0 = no compression)",
+    )
+    p.add_argument("--predictive_seed", type=int, default=0)
+    p.add_argument("--batch_chunk_size", type=int, default=64)
+    p.add_argument("--out", required=True, help="output prefix")
+    p.add_argument(
+        "--device", default=None, help="default: cuda if available, else cpu"
+    )
+    p.add_argument(
+        "--no_plots",
+        action="store_true",
+        help="skip per-part plots (useful for parallel shards before merge)",
+    )
+    _add_loop_override_args(p)
 
 
 def merge_parser(p: argparse.ArgumentParser) -> None:
@@ -460,7 +556,151 @@ def run_command(a: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             .tail(1)
             .to_string(index=False)
         )
-    _plot(prefix)
+    if not getattr(a, "no_plots", False):
+        _plot(prefix)
+
+
+def run_oracle_command(
+    a: argparse.Namespace, parser: argparse.ArgumentParser
+) -> None:
+    import json
+    import os
+    import time
+    from dataclasses import asdict
+
+    import torch
+
+    from causal_active_learning.evaluation.summaries import summarise
+    from causal_active_learning.integrations.citnp.experiment import (
+        build_tasks,
+        load_experiment,
+        make_strategies,
+        run_experiment,
+    )
+    from causal_active_learning.integrations.citnp.oracle_model import (
+        build_bge_oracle_model,
+    )
+    from CITNP.datasets.create_mixed_regime_chunks import _git_commit, load_config
+    from CITNP.utils.config_files import config_fingerprint
+
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "1")))
+    data_cfg = load_config(a.data_config)
+    prefix = a.out.removesuffix(".csv")
+    overrides = _overrides(a)
+    value_searches = None
+    if a.value_search is not None:
+        value_searches = [
+            s.strip() for s in a.value_search.split(",") if s.strip()
+        ]
+    try:
+        spec = load_experiment(a.experiment)
+        setting = spec.name
+        task_indices = _ints(a.task_indices) or list(range(spec.num_tasks))
+        restarts = _ints(a.restart_indices) or list(
+            range(spec.restarts_per_task)
+        )
+        tasks = build_tasks(spec, data_cfg, a.seed, task_indices)
+        initial_rows = spec.initial_observational_rows
+        names = (
+            spec.strategies
+            if a.strategies is None
+            else [s.strip() for s in a.strategies.split(",") if s.strip()]
+        )
+        configs = lambda name: spec.config(name, **overrides)  # noqa: E731
+        strategies = make_strategies(configs, names, value_searches)
+    except ValueError as error:
+        parser.error(str(error))
+
+    device = a.device or _default_device()
+    D = tasks[0].environment.num_variables
+    num_comp = (
+        None if a.num_mixture_components <= 0 else int(a.num_mixture_components)
+    )
+    oracle_model = build_bge_oracle_model(
+        data_cfg,
+        D,
+        device=device,
+        allow_unfiltered_oracle=a.allow_unfiltered_oracle,
+        graph_prior_samples=a.graph_prior_samples,
+        graph_prior_cache=a.graph_prior_cache,
+        num_mc_samples=a.num_mc_samples,
+        eval_num_mc_samples=a.eval_num_mc_samples,
+        num_mixture_components=num_comp,
+        predictive_seed=a.predictive_seed,
+        batch_chunk_size=a.batch_chunk_size,
+    )
+    t0 = time.time()
+    tables = run_experiment(
+        oracle_model,
+        setting,
+        tasks,
+        restarts,
+        strategies,
+        initial_rows,
+        seed=a.seed,
+        training_support=None,
+        surrogate_steps=_ints(a.surrogate_steps) or [],
+        progress=print,
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(prefix)), exist_ok=True)
+    for name, df in tables.as_dict().items():
+        df.to_csv(f"{prefix}_{name}.csv", index=False)
+    summary = summarise(tables.steps)
+    summary.to_csv(f"{prefix}_summary.csv", index=False)
+
+    def config_meta(path: str) -> dict:
+        return {
+            "path": path,
+            "sha256": _sha256(path),
+            "fingerprint": config_fingerprint(path),
+        }
+
+    meta = {
+        "model_type": "bge_oracle",
+        "setting": setting,
+        "experiment": config_meta(a.experiment),
+        "data_config": config_meta(a.data_config),
+        "allow_unfiltered_oracle": bool(a.allow_unfiltered_oracle),
+        "oracle_settings": {
+            "num_mc_samples": a.num_mc_samples,
+            "eval_num_mc_samples": a.eval_num_mc_samples,
+            "num_mixture_components": num_comp,
+            "predictive_seed": a.predictive_seed,
+            "batch_chunk_size": a.batch_chunk_size,
+            "device": str(device),
+        },
+        "seed": a.seed,
+        "tasks": [
+            {
+                "task": t.task,
+                "treatment": t.query.treatment,
+                "outcome": t.query.outcome,
+                "relation": t.relation,
+                "num_variables": t.environment.num_variables,
+                "treatment_values": t.query.treatment_values.tolist(),
+            }
+            for t in tasks
+        ],
+        "restarts": restarts,
+        "initial_observational_rows": initial_rows,
+        "strategies": {s.label: asdict(s.config) for s in strategies},
+        "observational_prediction": oracle_model.supports_observational_prediction,
+        "git_commit": _git_commit(),
+        "args": vars(a),
+        "seconds": time.time() - t0,
+    }
+    with open(prefix + "_meta.json", "w") as f:
+        json.dump(meta, f, indent=2, default=str)
+    print(f"wrote {prefix}_*.csv and {prefix}_meta.json")
+    if not summary.empty:
+        print(
+            summary[["strategy", "step", "num_runs", "mean_query_kl"]]
+            .groupby("strategy")
+            .tail(1)
+            .to_string(index=False)
+        )
+    if not getattr(a, "no_plots", False):
+        _plot(prefix)
 
 
 def _plot(prefix: str, all_calibration_pairs: bool = False) -> None:
@@ -515,6 +755,10 @@ def plot_panels_command(a: argparse.Namespace, parser) -> None:
 
 COMMANDS = {
     "run": (run_parser, "run one experiment (one setting), or an ad hoc run"),
+    "run-oracle": (
+        run_oracle_parser,
+        "run one experiment with the exact BGe Bayesian oracle",
+    ),
     "merge": (merge_parser, "merge partial runs and recompute the summary"),
     "plot-panels": (plot_panels_parser, "ABCI Figure 4 layout from summaries"),
     "plot": (plot_parser, "redraw the figures of a run from its CSVs"),
@@ -536,6 +780,8 @@ def main(argv: list[str] | None = None) -> None:
     a = ap.parse_args(sys.argv[1:] if argv is None else argv)
     if a.command == "run":
         run_command(a, parsers["run"])
+    elif a.command == "run-oracle":
+        run_oracle_command(a, parsers["run-oracle"])
     elif a.command == "merge":
         merge_command(a)
     elif a.command == "plot-panels":

@@ -556,6 +556,8 @@ def _compute_run_hashes(
         )
         override_hash = hashlib.sha1(override_payload.encode()).hexdigest()[:10]
         lines.append(f"cli_overrides={override_hash}")
+    if getattr(args, "fine_tune_from", None):
+        lines.append(f"fine_tune_from={Path(args.fine_tune_from).resolve()}")
     return "\n".join(lines), data_hash, model_hash, train_hash, train_data_fp
 
 
@@ -610,6 +612,11 @@ def prepare_managed_run(args: argparse.Namespace) -> bool:
                     "Use a new --run_name, or pass --force_resume if you know "
                     "the current configs match the original run."
                 )
+            # Resuming a fine-tune run that already has its own last_model.pt:
+            # continue from last_model.pt instead of reloading --fine_tune_from.
+            if args.fine_tune_from:
+                args._fine_tune_source = args.fine_tune_from
+                args.fine_tune_from = None
         else:
             record_hashes = True
 
@@ -779,7 +786,7 @@ def restore_full_state(trainer, path) -> None:
     strict model weights, optimiser and scheduler state, global step, epoch and
     best validation loss. Only epoch-boundary checkpoints (last_model.pt) can be
     resumed: a mid-epoch step_N.pt would repeat part of an epoch."""
-    state = torch.load(path, map_location="cpu")
+    state = torch.load(path, map_location="cpu", weights_only=False)
     step = int(state["global_step"])
     if step % trainer.steps_per_epoch:
         raise ValueError(
@@ -1036,7 +1043,11 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
     if args.resume_full and not Path(args.resume_full).is_file():
         raise FileNotFoundError(args.resume_full)
     if args.fine_tune_from:
-        state = torch.load(args.fine_tune_from, map_location="cpu")
+        if not Path(args.fine_tune_from).is_file():
+            raise FileNotFoundError(args.fine_tune_from)
+        state = torch.load(
+            args.fine_tune_from, map_location="cpu", weights_only=False
+        )
         model.load_state_dict(state.get("model_state_dict", state))  # strict
         print(f"Loaded weights from {args.fine_tune_from}")
 
@@ -1152,6 +1163,9 @@ def build_trainer(args: argparse.Namespace, data_cfg: MixedRegimeConfig):
         "train_config": resolved_train,
         "optimizer_config": resolved_optimizer,
     }
+    ft_source = args.fine_tune_from or getattr(args, "_fine_tune_source", None)
+    if ft_source:
+        checkpoint_metadata["fine_tune_from"] = str(ft_source)
 
     dataconfig, optimizerconfig, trainingconfig, loggingconfig = (
         convert_trainerdict_to_config(

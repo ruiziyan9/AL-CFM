@@ -1,0 +1,20 @@
+# Selective benchmark M5: collider-shielded direct+mediated triangle (non-T intervenable).
+#
+# DAG (0-indexed, 5 edges — 100% supported in ER(5) of oracle_d5_iw_a075_sc_filter):
+#   X1 -> X0 -> X2,  X1 -> X2,  X1 -> X3 <- X4
+# Query: p(X2 | do(X1 = psi)), psi ~ U[2, 5] (non-zero direct + mediated effect).
+#
+# Identifiability:
+# - V-structure X1 -> X3 <- X4 orients edges into X3; X3 and X4 are uninformative.
+# - The {X0, X1, X2} triangle has all 6 orientations in the MEC (all 6 in RB prior).
+# - Under panel (b) (T = X1 not intervenable), do(X0) is the primary informative
+#   non-T intervention (strongest selectivity for both BGe and CITNP).
+extends: benchmark_m2_mediation_non_t.yaml
+name: benchmark_m5_tri_med_non_t
+task_source:
+  kind: fixed_graph
+  num_variables: 5
+  edges: [[1, 0], [0, 2], [1, 2], [1, 3], [4, 3]]
+  num_tasks: 10
+  restarts_per_task: 3
+

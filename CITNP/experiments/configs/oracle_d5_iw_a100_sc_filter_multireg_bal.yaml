@@ -1,0 +1,23 @@
+# Proposal P5: Multi-non-T design + balanced 4-8 edge graph prior (P3) +
+# moderate IW alpha0=1.0 with tighter MEC-invariant SNR filter (for retraining
+# from scratch with cleaner, lower-noise target queries).
+#
+# Raising alpha0 from 0.75 -> 1.0 tightens the inverse-Gamma variance tail so
+# a tighter MEC-invariant filter (min_abs_corr=0.25, max_vif=15, max_var=5.0)
+# runs with 0% capping (~877 draws/SCM vs ~2170 & 1.9% capped at alpha0=0.75).
+#
+# Verified over N=1,500 simulated tasks:
+#   - Unseen T, K_other >= 2: 58.5%  |  K_other >= 3: 35.6%
+#   - Unseen T, K_other >= 2 & >= 15 rows/regime: 55.5%
+#   - Low-noise query pairs (sd <= 1.5 / <= 1.2): 88.5% / 76.2%
+#   - Golden (T, Y) pairs (K>=2, sd<=1.5): 52.2% (33.5% MEC-ambiguous)
+#
+# Train with SKIP_ORACLE_BANK=1.
+extends: oracle_d5_iw_a075_sc_filter_multireg_bal.yaml
+alpha0: 1.0
+scm_filter:
+  min_abs_corr: 0.25
+  max_vif: 15
+  max_var: 5
+  max_draws: 20000
+  batch_size: 256

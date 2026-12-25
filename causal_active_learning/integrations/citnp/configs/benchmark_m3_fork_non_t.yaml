@@ -1,0 +1,18 @@
+# Selective benchmark M3: collider-shielded confounded fork (non-T intervenable).
+#
+# DAG (0-indexed, 5 edges — same skeleton and 3-DAG MEC as M2):
+#   X0 -> X1,  X0 -> X2,  X1 -> X3 <- X0,  X4 -> X3
+# Query: p(X2 | do(X1 = psi)), psi ~ U[2, 5] (null true causal effect, confounded
+# by X0; rival MEC chain X1 -> X0 -> X2 predicts non-zero effect).
+#
+# Under panel (b) (T = X1 not intervenable), ONLY do(X0) (confounder) distinguishes
+# the true fork from the rival mediation chain; do(X2), do(X3), do(X4), obs do not.
+extends: benchmark_m2_mediation_non_t.yaml
+name: benchmark_m3_fork_non_t
+task_source:
+  kind: fixed_graph
+  num_variables: 5
+  edges: [[0, 1], [0, 2], [1, 3], [0, 3], [4, 3]]
+  num_tasks: 10
+  restarts_per_task: 3
+

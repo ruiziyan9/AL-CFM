@@ -1,0 +1,19 @@
+# Proposal P3: Multi-non-T design (P2) + balanced medium-density D=5 graph prior
+# on IW(alpha0=0.75) MEC-filtered mechanisms (for retraining from scratch).
+#
+# Fixes two quirks of oracle_d5_iw_a15.yaml's graph prior ([ER, ER, SF, FC]
+# with degrees [3, 5, 8, 9]):
+#   1. Closes the 0% support hole at 6-edge DAGs (ER now covers 4, 5, 6, 7, 8).
+#   2. Cuts dense 8-10 edge graph mass from ~50% (25% complete) down to ~30%
+#      (~16.7% complete), making 4-7 edge DAGs (M2/M3/M5/Fig. 4) central and
+#      speeding up MEC-filter sampling by ~33% (~126 draws/SCM, 0% capped).
+#
+# Verified over N=1,500 simulated tasks:
+#   - Unseen T, K_other >= 2: 57.9%  |  K_other >= 3: 33.7%
+#   - Unseen T, K_other >= 2 & >= 15 rows/regime: 55.1%
+#   - Golden (T, Y) pairs (K>=2, sd<=1.5): 46.4% (29.8% MEC-ambiguous)
+#
+# Train with SKIP_ORACLE_BANK=1.
+extends: oracle_d5_iw_a075_sc_filter_multireg.yaml
+graph_type: [ER, ER, ER, ER, SF, FC]
+graph_degrees: {5: [4, 5, 6, 7, 8]}
