@@ -17,10 +17,10 @@
 #   - Query mix (qry_groups=[1], qry_type_probs=[0.05, 0.95, 0.0]): produces a
 #     nearly uniform 6-bucket mix (unseen K0..K4: 15-17% each; seen do(T):
 #     ~20% across K=1..5) while avoiding context duplication (~33% faster).
-#   - Context sizes (n_ctx_range=[64, 240], n_obs_min=48, dirichlet_alpha_range
-#     [0.3, 5.0]): covers AL budgets up to 50 (214 rows) and 17-regime K4 at
-#     n_reg=40 (224 rows), centers n_obs right on 64, and matches fixed-budget
-#     AL per-regime counts.
+#   - Context sizes (n_ctx_range=[64, 360], n_obs_min=48, dirichlet_alpha_range
+#     [0.3, 5.0]): keeps the full [64, 360] context support of P0 while
+#     covering early AL (36% of int. regimes <= 15 rows, q10 = 3-5 for K>=2),
+#     17-regime n_reg=40, and longer AL horizons without overfitting to 240.
 #   - Do-values (p_wide_do=1.0, wide_do_range=[4.0, 6.0], p_clustered_do=0.3):
 #     100% flat Uniform U[-w, w], no Gaussian pile-up near 0, 100% in-support
 #     for AL [-6, 6]; 30% of tasks partition each interventional context regime
@@ -34,7 +34,7 @@ graph_degrees: {5: [5, 6, 7, 8, 9]}
 k_max: 5
 p_k0: 0.16
 p_geom: 0.0
-n_ctx_range: [64, 240]
+n_ctx_range: [64, 360]
 n_obs_min: 48
 dirichlet_alpha_range: [0.3, 5.0]
 p_wide_do: 1.0
