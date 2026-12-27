@@ -75,6 +75,7 @@ PER_METHOD_STYLE = {
 
 METHOD_COLORS = {
     "ours": "#1f77b4",
+    "ours_ft": "#d62728",
     "abci": "#ff7f0e",
     "bge": "#2ca02c",
 }
@@ -422,7 +423,7 @@ def plot_al(root: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     frames = []
     for key, _, _ in BENCHMARKS:
-        for method in ("ours", "abci", "bge"):
+        for method in ("ours", "ours_ft", "abci", "bge"):
             p = root / key / method / "al_steps.csv"
             if not p.is_file():
                 print(f"WARNING: missing {p}, skipping ({key}, {method})")
@@ -475,7 +476,8 @@ def plot_al(root: Path) -> None:
     for mkey, mtitle, eig_lbl in (
         ("bge", "Exact BGe Oracle", "EIG"),
         ("abci", "ABCI-Linear-IW", "U_CR (EIG)"),
-        ("ours", "Ours (CITNP)", "EIG"),
+        ("ours", "Base CITNP (Ours)", "EIG"),
+        ("ours_ft", "Fine-tuned CITNP (Ours)", "EIG"),
     ):
         sub_m = summary[summary["method"] == mkey]
         if sub_m.empty:
@@ -542,14 +544,16 @@ def plot_al(root: Path) -> None:
             plt.close(fig)
             print(f"Saved {out_path}")
 
-    # 2. Combined 3-panel EIG comparison (Ours EIG, ABCI U_CR, BGe EIG + Obs baselines)
+    # 2. Combined 3-panel EIG comparison (Base CITNP, Fine-tuned CITNP, ABCI U_CR, BGe EIG + Obs baselines)
+    m_order = [m for m in ("ours", "ours_ft", "abci", "bge") if not summary[summary["method"] == m].empty]
     m_labels = {
-        "ours": ("Ours (CITNP) EIG", "Ours (CITNP) Obs"),
+        "ours": ("Base CITNP EIG", "Base CITNP Obs"),
+        "ours_ft": ("Fine-tuned CITNP EIG", "Fine-tuned CITNP Obs"),
         "abci": ("ABCI-Linear-IW U_CR", "ABCI-Linear-IW Obs"),
         "bge": ("Exact BGe Oracle EIG", "Exact BGe Oracle Obs"),
     }
     for log_scale, suffix in ((False, ""), (True, "_log")):
-        fig = plt.figure(figsize=(15.5, 5.5), dpi=160)
+        fig = plt.figure(figsize=(16.0, 5.7), dpi=160)
         grid = fig.add_gridspec(2, 3, height_ratios=[4.2, 1.3], hspace=0.40, wspace=0.22)
         first_ax = None
         y_col = "geomean" if log_scale else "mean"
@@ -559,14 +563,14 @@ def plot_al(root: Path) -> None:
             ax = fig.add_subplot(grid[0, idx])
             first_ax = first_ax or ax
             psub = summary[summary["benchmark"] == key]
-            for mkey in ("ours", "abci", "bge"):
+            for mkey in m_order:
                 d = psub[(psub["method"] == mkey) & (psub["design"] == "eig")].sort_values("step")
                 if d.empty:
                     continue
                 c = METHOD_COLORS[mkey]
                 ax.plot(d["step"], d[y_col], color=c, ls="-", lw=2.1, label=m_labels[mkey][0])
-                ax.fill_between(d["step"], d[lo_col], d[hi_col], color=c, alpha=0.14, lw=0)
-            for mkey in ("ours", "abci", "bge"):
+                ax.fill_between(d["step"], d[lo_col], d[hi_col], color=c, alpha=0.13, lw=0)
+            for mkey in m_order:
                 d = psub[(psub["method"] == mkey) & (psub["design"] == "observational")].sort_values("step")
                 if d.empty:
                     continue
@@ -590,16 +594,17 @@ def plot_al(root: Path) -> None:
             handles,
             labels,
             loc="upper center",
-            ncol=3,
-            fontsize=9.0,
+            ncol=len(m_order),
+            fontsize=8.8,
             frameon=True,
             bbox_to_anchor=(0.5, 1.03),
         )
-        fig.suptitle(
-            "Stage 2: EIG Active Learning Comparison — Ours vs. ABCI-Linear-IW vs. Exact BGe Oracle",
-            fontsize=12.0,
-            y=1.10,
+        title_str = (
+            "Stage 2: EIG Active Learning — Base vs. Fine-tuned CITNP vs. ABCI-Linear-IW vs. Exact BGe Oracle"
+            if "ours_ft" in m_order
+            else "Stage 2: EIG Active Learning Comparison — Ours vs. ABCI-Linear-IW vs. Exact BGe Oracle"
         )
+        fig.suptitle(title_str, fontsize=12.0, y=1.10)
         out_path = out_dir / f"stage2_al_eig_comparison{suffix}.png"
         fig.savefig(out_path, dpi=160, bbox_inches="tight")
         plt.close(fig)
@@ -609,7 +614,8 @@ def plot_al(root: Path) -> None:
     present_methods = [
         (mkey, mname)
         for mkey, mname in (
-            ("ours", "Ours (CITNP) EIG"),
+            ("ours", "Base CITNP EIG"),
+            ("ours_ft", "Fine-tuned CITNP EIG"),
             ("abci", "ABCI-Linear-IW U_CR"),
             ("bge", "Exact BGe Oracle EIG"),
         )
@@ -654,6 +660,82 @@ def plot_al(root: Path) -> None:
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved {out_path}")
+
+    # 4. Per-run trajectory raster (each horizontal row = 1 exact (task, restart) run over steps 1..25)
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+    from matplotlib.patches import Patch
+
+    cmap = ListedColormap([node_colors[nk] for nk in node_order])
+    norm = BoundaryNorm(np.arange(len(node_order) + 1) - 0.5, len(node_order))
+    code_map = {nk: i for i, nk in enumerate(node_order)}
+
+    fig, axes = plt.subplots(
+        n_rows, 3, figsize=(15.0, 3.6 * n_rows + 0.8), dpi=160, sharex=True, sharey=True, squeeze=False
+    )
+    steps_grid = np.arange(1, max_s + 1)
+    for r_i, (mkey, mname) in enumerate(present_methods):
+        for c_i, (key, title, _) in enumerate(BENCHMARKS):
+            ax = axes[r_i, c_i]
+            sub = raw[(raw["benchmark"] == key) & (raw["method"] == mkey) & (raw["design"] == "eig") & (raw["step"] > 0)].copy()
+            if sub.empty:
+                continue
+            sub["nkey"] = sub["chosen_node"].astype(str).replace({"0.0": "0", "1.0": "1", "2.0": "2", "3.0": "3", "4.0": "4"})
+            sub["code"] = sub["nkey"].map(code_map)
+            run_pairs = sorted(sub[["task", "restart"]].drop_duplicates().itertuples(index=False, name=None))
+            run_idx = {pair: idx for idx, pair in enumerate(run_pairs)}
+            mat = np.full((len(run_pairs), len(steps_grid)), np.nan)
+            for row in sub.itertuples(index=False):
+                ri = run_idx[(row.task, row.restart)]
+                ci = int(row.step) - 1
+                if 0 <= ci < len(steps_grid):
+                    mat[ri, ci] = row.code
+
+            ax.imshow(
+                mat,
+                aspect="auto",
+                interpolation="nearest",
+                cmap=cmap,
+                norm=norm,
+                extent=[0.5, max_s + 0.5, len(run_pairs) - 0.5, -0.5],
+            )
+            # Subtle white separators between tasks (every 3 restarts)
+            tasks_unique = sorted({t for t, _ in run_pairs})
+            n_rest = len(run_pairs) // max(len(tasks_unique), 1)
+            for t_i in range(1, len(tasks_unique)):
+                ax.axhline(t_i * n_rest - 0.5, color="white", lw=1.0, alpha=0.9)
+            # Subtle vertical grid lines between steps
+            for s_x in range(1, max_s):
+                ax.axvline(s_x + 0.5, color="white", lw=0.35, alpha=0.45)
+
+            if r_i == 0:
+                ax.set_title(title, fontsize=9.8)
+            if c_i == 0:
+                ax.set_ylabel(f"{mname}\nRun (Task T0-T9 x 3)", fontsize=8.8)
+                ax.set_yticks([t_i * n_rest + (n_rest - 1) / 2.0 for t_i in range(len(tasks_unique))])
+                ax.set_yticklabels([f"T{t}" for t in tasks_unique], fontsize=7.5)
+            if r_i == n_rows - 1:
+                ax.set_xlabel("Acquisition step (time order)")
+                ax.set_xticks([1, 5, 10, 15, 20, max_s])
+
+    traj_handles = [Patch(facecolor=node_colors[nk], edgecolor="#333333", lw=0.5, label=node_labels[nk]) for nk in node_order]
+    fig.legend(
+        handles=traj_handles,
+        loc="upper center",
+        ncol=len(node_order),
+        fontsize=9.2,
+        frameon=True,
+        bbox_to_anchor=(0.5, 1.015),
+    )
+    fig.suptitle(
+        "Stage 2 Per-Run Acquisition Trajectories (Each Row = One Exact (Task, Restart) Run Across Steps 1-25)",
+        fontsize=12.0,
+        y=1.045,
+    )
+    fig.tight_layout()
+    traj_path = out_dir / "stage2_al_trajectories.png"
+    fig.savefig(traj_path, dpi=160, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved {traj_path}")
 
 
 def main() -> None:

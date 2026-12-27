@@ -185,6 +185,9 @@ CONFIG_FIELD_DEFAULTS: dict[str, Any] = {
     "heldout_rows_per_regime": [10, 75],
     "p_clustered_do": 0.0,
     "clustered_do_batch_size": [2, 6],
+    "p_al_rollout": 0.0,
+    "al_rollout_batch_size": [3, 20],
+    "al_rollout_p_boundary": 0.0,
 }
 
 
@@ -203,6 +206,11 @@ CLUSTERED_DO_FIELDS = (
     "p_clustered_do",
     "clustered_do_batch_size",
 )
+AL_ROLLOUT_FIELDS = (
+    "p_al_rollout",
+    "al_rollout_batch_size",
+    "al_rollout_p_boundary",
+)
 
 
 def config_mapping(cfg: "MixedRegimeConfig") -> dict:
@@ -217,6 +225,9 @@ def config_mapping(cfg: "MixedRegimeConfig") -> dict:
             out.pop(name)
     if not cfg.p_clustered_do:
         for name in CLUSTERED_DO_FIELDS:
+            out.pop(name)
+    if not cfg.p_al_rollout:
+        for name in AL_ROLLOUT_FIELDS:
             out.pop(name)
     return out
 
@@ -384,6 +395,19 @@ class MixedRegimeConfig:
     # 0.0 (the default) makes no extra draw, preserving existing tasks verbatim.
     p_clustered_do: float = 0.0
     clustered_do_batch_size: tuple[int, int] = (2, 6)
+    # Random active-learning rollout design (`_al_rollout_design`): with
+    # probability `p_al_rollout` per task, sample an initial observational
+    # dataset of N0 ~ U{n_obs_lo, n_ctx - 1} rows (n_obs_lo = n_obs_min + 1
+    # when n_obs_min > 0 else 1), an actionable node subset I of size
+    # M ~ U{1, min(D, k_max)}, and an episode batch size R from a mild discrete
+    # log-normal on `al_rollout_batch_size`, then roll out uniform random
+    # interventions on I with exact R-row do-value repeats (always
+    # Uniform(-w, w) with w ~ U(wide_do_range), optionally boundary-biased with
+    # probability `al_rollout_p_boundary`), naturally truncating the last batch
+    # to fit `n_ctx`. 0.0 (the default) makes no extra draw.
+    p_al_rollout: float = 0.0
+    al_rollout_batch_size: tuple[int, int] = (3, 20)
+    al_rollout_p_boundary: float = 0.0
 
     def __post_init__(self):
         """Validate the config and normalise types after JSON/YAML loading."""
@@ -517,6 +541,41 @@ class MixedRegimeConfig:
             self._validate_grouped()
         self._validate_heldout_treatment()
         self._validate_clustered_do()
+        self._validate_al_rollout()
+
+    def _validate_al_rollout(self) -> None:
+        """Checks of the AL-rollout fields."""
+        self.p_al_rollout = float(self.p_al_rollout)
+        self.al_rollout_batch_size = tuple(  # type: ignore[assignment]
+            int(v) for v in self.al_rollout_batch_size
+        )
+        self.al_rollout_p_boundary = float(self.al_rollout_p_boundary)
+        if not 0.0 <= self.p_al_rollout <= 1.0:
+            raise ValueError("p_al_rollout must be in [0, 1]")
+        if len(self.al_rollout_batch_size) != 2:
+            raise ValueError("al_rollout_batch_size must be (lo, hi)")
+        lo, hi = self.al_rollout_batch_size
+        if not 1 <= lo <= hi:
+            raise ValueError(
+                "al_rollout_batch_size must be (lo, hi) with 1 <= lo <= hi"
+            )
+        if not 0.0 <= self.al_rollout_p_boundary <= 1.0:
+            raise ValueError("al_rollout_p_boundary must be in [0, 1]")
+        if self.p_al_rollout > 0.0:
+            if self.k_max < 1:
+                raise ValueError("p_al_rollout > 0 requires k_max >= 1")
+            if self.heldout_treatment_prob > 0.0:
+                raise ValueError(
+                    "p_al_rollout > 0 cannot be combined with "
+                    "heldout_treatment_prob > 0"
+                )
+            if len(self.wide_do_range) != 2 or not (
+                0.0 < float(self.wide_do_range[0]) <= float(self.wide_do_range[1])
+            ):
+                raise ValueError(
+                    "p_al_rollout > 0 requires wide_do_range=(lo, hi) with "
+                    "0 < lo <= hi"
+                )
 
     def _validate_clustered_do(self) -> None:
         """Checks of the clustered-do fields."""
@@ -655,6 +714,10 @@ class Design:
     # Optional fixed do-value per context regime (None = draw from do_dist as
     # usual). Used by diagnostics such as plot_obs_vs_int; default off.
     regime_do_values: list[float | None] | None = None
+    # Optional per-row do-values per context regime (one 1D float64 array of
+    # length n_r per regime, or None for observational / default random draws).
+    # Used by `_al_rollout_design` to place exact batched AL do-values.
+    regime_row_do_values: list[np.ndarray | None] | None = None
     # Held-out-treatment design only (`_heldout_treatment_design`): the first
     # group's treatment, which no context regime intervenes on. None otherwise.
     heldout_treatment: int | None = None
@@ -680,6 +743,17 @@ class Design:
             raise ValueError(
                 "regime_do_values and regime_targets differ in length"
             )
+        if self.regime_row_do_values is not None:
+            if len(self.regime_row_do_values) != len(self.regime_targets):
+                raise ValueError(
+                    "regime_row_do_values and regime_targets differ in length"
+                )
+            for n_r, vals in zip(self.regime_sizes, self.regime_row_do_values):
+                if vals is not None and len(vals) != n_r:
+                    raise ValueError(
+                        f"regime_row_do_values entry has len {len(vals)}, "
+                        f"expected {n_r}"
+                    )
 
 
 @dataclass
@@ -1045,6 +1119,14 @@ def sample_design(
             )
         if np.random.rand() < cfg.heldout_treatment_prob:
             return _heldout_treatment_design(cfg, D, n_ctx, n_groups)
+    if cfg.p_al_rollout > 0.0:
+        if num_regimes is not None:
+            raise ValueError(
+                "p_al_rollout > 0 is not supported with a fixed "
+                "number of regimes per batch (same_numregimes_per_batch)"
+            )
+        if np.random.rand() < cfg.p_al_rollout:
+            return _al_rollout_design(cfg, D, n_ctx, n_groups)
     has_obs, K = _draw_regime_counts(cfg, D, num_regimes)
 
     # K distinct single-node targets; the observational regime (if any) is first.
@@ -1219,6 +1301,130 @@ def _heldout_treatment_design(
     )
 
 
+def _sample_mild_lognormal_int(
+    lo: int, hi: int, sigma: float = 0.80
+) -> int:
+    """Sample an integer in [lo, hi] from a mild discrete log-normal centred
+    at the log-midpoint mu = 0.5 * (log(lo) + log(hi))."""
+    if lo == hi:
+        return int(lo)
+    rs = np.arange(lo, hi + 1, dtype=np.float64)
+    mu = 0.5 * (math.log(lo) + math.log(hi))
+    log_w = -0.5 * ((np.log(rs) - mu) / sigma) ** 2 - np.log(rs)
+    w = np.exp(log_w - log_w.max())
+    return int(np.random.choice(rs.astype(int), p=w / w.sum()))
+
+
+def _sample_al_step_do_value(w: float, p_boundary: float) -> float:
+    """Draw one rollout experiment's do-value in [-w, w]: flat Uniform(-w, w),
+    or with probability `p_boundary` at/near +-w (50% exact +-w, 50%
+    +-Uniform(0.8w, w))."""
+    if p_boundary > 0.0 and np.random.rand() < p_boundary:
+        sign = -1.0 if np.random.rand() < 0.5 else 1.0
+        if np.random.rand() < 0.5:
+            return sign * w
+        return sign * float(np.random.uniform(0.8 * w, w))
+    return float(np.random.uniform(-w, w))
+
+
+def _al_rollout_design(
+    cfg: MixedRegimeConfig,
+    D: int,
+    n_ctx: int | None,
+    n_groups: int | None,
+) -> Design:
+    """Random active-learning rollout design (exact fixed `n_ctx`, zero padding).
+
+    - n_ctx: given (same_nctx_per_batch=True) or drawn from `cfg.n_ctx_range`;
+    - do_dist: always Uniform(-w, w) with w ~ U(cfg.wide_do_range);
+    - initial observational rows N0 ~ U{n_obs_lo, n_ctx - 1} where
+      n_obs_lo = n_obs_min + 1 (if n_obs_min > 0 else 1), matching
+      `sample_design` and `TrainingSupport`;
+    - actionable node subset I of size M ~ U{1, min(D, k_max)};
+    - episode batch size R ~ mild discrete log-normal on `al_rollout_batch_size`;
+    - uniform random transitions i_t ~ Uniform(I) with exact R-row repeats of
+      v_t, naturally truncating the final batch to min(R, rem) so total context
+      rows equal n_ctx exactly.
+    """
+    if n_ctx is None:
+        lo, hi = cfg.n_ctx_range
+        n_ctx = int(np.random.randint(lo, hi + 1))
+    n_ctx = int(n_ctx)
+
+    w = float(np.random.uniform(*cfg.wide_do_range))
+    do_dist = {"kind": "uniform", "width": w}
+
+    n_obs_lo = cfg.n_obs_min + 1 if cfg.n_obs_min > 0 else 1
+    if n_ctx <= n_obs_lo:
+        n0, rem = n_ctx, 0
+    else:
+        n0 = int(np.random.randint(n_obs_lo, n_ctx))
+        rem = n_ctx - n0
+
+    m_cap = max(1, min(D, cfg.k_max))
+    M = int(np.random.randint(1, m_cap + 1))
+    actionable = np.random.choice(D, size=M, replace=False).tolist()
+    R = _sample_mild_lognormal_int(
+        cfg.al_rollout_batch_size[0], cfg.al_rollout_batch_size[1], sigma=0.80
+    )
+
+    by_node: dict[int, list[np.ndarray]] = {}
+    while rem > 0:
+        r_t = min(R, rem)
+        node = int(actionable[int(np.random.randint(0, M))])
+        val = _sample_al_step_do_value(w, cfg.al_rollout_p_boundary)
+        by_node.setdefault(node, []).append(
+            np.full(r_t, val, dtype=np.float64)
+        )
+        rem -= r_t
+
+    seen = sorted(by_node.keys())
+    unseen = sorted(set(range(D)) - set(seen))
+    regime_targets: list[tuple[int, ...]] = [()] + [(j,) for j in seen]
+    regime_sizes = [n0] + [
+        int(sum(len(c) for c in by_node[j])) for j in seen
+    ]
+    regime_row_do_values: list[np.ndarray | None] = [None] + [
+        np.concatenate(by_node[j]) for j in seen
+    ]
+
+    if cfg.qry_mode == "grouped":
+        return _grouped_design(
+            cfg,
+            D,
+            n_groups,
+            seen,
+            unseen,
+            regime_targets,
+            regime_sizes,
+            do_dist,
+            None,
+            regime_row_do_values=regime_row_do_values,
+        )
+
+    if n_groups is not None:
+        raise ValueError("n_groups is only valid in grouped qry_mode")
+    qw = _qry_type_weights(cfg, len(seen), len(unseen))
+    types = np.random.choice(3, size=cfg.n_qry, p=qw)
+    qry_targets: list[tuple[int, ...]] = []
+    for t in types:
+        if t == 0:
+            qry_targets.append((int(np.random.choice(seen)),))
+        elif t == 1:
+            qry_targets.append((int(np.random.choice(unseen)),))
+        else:
+            qry_targets.append(())
+    return Design(
+        num_variables=D,
+        regime_targets=regime_targets,
+        regime_sizes=regime_sizes,
+        do_dist=do_dist,
+        qry_targets=qry_targets,
+        alpha=None,
+        regime_row_do_values=regime_row_do_values,
+    )
+
+
 def _grouped_design(
     cfg: MixedRegimeConfig,
     D: int,
@@ -1228,7 +1434,8 @@ def _grouped_design(
     regime_targets: list[tuple[int, ...]],
     regime_sizes: list[int],
     do_dist: dict,
-    alpha: float,
+    alpha: float | None,
+    regime_row_do_values: list[np.ndarray | None] | None = None,
 ) -> Design:
     """Grouped query mode: G groups with distinct single-node treatments.
 
@@ -1274,6 +1481,7 @@ def _grouped_design(
         n_groups=G,
         group_treatments=treatments,
         group_types=types,
+        regime_row_do_values=regime_row_do_values,
     )
 
 
@@ -1611,9 +1819,27 @@ def _generate_once(
                 for j in targets:
                     int_val[row : row + n_r, j] = v
             row += n_r
+    # Per-row do-values (e.g. exact repeated batches from `_al_rollout_design`)
+    # overwrite the independent draws.
+    if design.regime_row_do_values is not None:
+        row = n_ref
+        for targets, n_r, vals in zip(
+            design.regime_targets,
+            design.regime_sizes,
+            design.regime_row_do_values,
+        ):
+            if vals is not None:
+                for j in targets:
+                    int_val[row : row + n_r, j] = vals
+            row += n_r
     # Clustered/repeated context do-values (AL-like batched regimes); skipped
-    # completely when p_clustered_do == 0 so no RNG draws occur.
-    if cfg.p_clustered_do > 0.0 and np.random.rand() < cfg.p_clustered_do:
+    # completely when p_clustered_do == 0 or when `_al_rollout_design` already
+    # supplied exact per-row do-values.
+    if (
+        design.regime_row_do_values is None
+        and cfg.p_clustered_do > 0.0
+        and np.random.rand() < cfg.p_clustered_do
+    ):
         row = n_ref
         fixed_vals = design.regime_do_values or [None] * len(design.regime_targets)
         for targets, n_r, v in zip(

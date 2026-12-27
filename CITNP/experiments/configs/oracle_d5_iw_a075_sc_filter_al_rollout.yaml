@@ -1,0 +1,32 @@
+# Calibrated Mixed Active-Learning Random Rollout training prior for D=5
+# IW(alpha0=0.75) MEC-filtered SCMs.
+#
+# Extends oracle_d5_iw_a075_sc_filter_broad.yaml (same diverse 5 ER + 3 SF + 1 FC
+# graph prior over degrees [5..9], same IW(0.75) + MEC-invariant scm_filter,
+# same n_ctx_range=[64, 360], n_obs_min=48, 100% Uniform[-w, w] with w in [4, 6]):
+#
+#   - 50% Random AL-Rollout branch (`p_al_rollout: 0.5`):
+#     * Fixed batch `n_ctx` (zero padding with `same_nctx_per_batch=True`).
+#     * Initial obs N0 ~ U{49, n_ctx - 1}; actionable subset I of size M ~ U{1..5}.
+#     * Episode batch size R ~ mild discrete log-normal on [3, 20] (sigma=0.80,
+#       mode=4, mean=8.5, max/min=7.2).
+#     * Uniform random node transitions on I with exact R-row do-value repeats,
+#       100% Uniform(-w, w) with 25% boundary emphasis at/near +-w
+#       (`al_rollout_p_boundary: 0.25`), and natural truncation of the last batch
+#       to fit `n_ctx` (covering autoregressive fantasy partial batches).
+#   - 50% Static multi-regime branch (`p_clustered_do: 0.0`, `p_k0: 0.30`):
+#     * Preserves ~15.3% Step-0 purely observational tasks (`unseen_K0`),
+#       continuous i.i.d. Uniform[-w, w] do-values, and arbitrary Dirichlet
+#       regime imbalances across K=1..5.
+#   - Query mix (`qry_groups: [1]`, `qry_type_probs: [0.10, 0.90, 0.0]`):
+#     * Balanced 6-bucket mix (unseen_K0 15.3%, K1 19.5%, K2 18.0%, K3 15.4%,
+#       K4 13.1%, seen_T 18.7%) while boosting Fig. 4(a) seen_T at K=1..2 by 2.4x.
+#
+# Train with VAL_ORACLE=0 (exact oracle does not model scm_filter).
+extends: oracle_d5_iw_a075_sc_filter_broad.yaml
+p_k0: 0.30
+p_clustered_do: 0.0
+qry_type_probs: [0.10, 0.90, 0.0]
+p_al_rollout: 0.5
+al_rollout_batch_size: [3, 20]
+al_rollout_p_boundary: 0.25

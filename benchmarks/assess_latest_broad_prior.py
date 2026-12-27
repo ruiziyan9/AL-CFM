@@ -590,10 +590,22 @@ def main() -> None:
     p_wide = float(getattr(cfg, "p_wide_do", 0.0))
     w_rng = getattr(cfg, "wide_do_range", (4.0, 6.0))
     p_cl = float(getattr(cfg, "p_clustered_do", 0.0))
+    p_al = float(getattr(cfg, "p_al_rollout", 0.0))
     if p_wide >= 0.999:
-        cl_str = f", {p_cl*100:.0f}% noisy-batch" if p_cl > 0 else ""
+        tags = []
+        if p_al > 0:
+            pb = float(getattr(cfg, "al_rollout_p_boundary", 0.0))
+            tags.append(f"{p_al*100:.0f}% AL-rollout" + (f" (pb={pb:g})" if pb > 0 else ""))
+        if p_cl > 0:
+            tags.append(f"{p_cl*100:.0f}% noisy-batch")
+        cl_str = (", " + ", ".join(tags)) if tags else ""
         do_lbl = f"Uniform U[-w, w], w in [{w_rng[0]:g}, {w_rng[1]:g}]{cl_str}\n(|do|<=1: {(do_abs<=1).mean()*100:.1f}%, |do|>=3: {(do_abs>=3).mean()*100:.1f}%)"
-        p9_title = "9. Context |do(X_j)| Scale (Uniform + Noisy Batches)" if p_cl > 0 else "9. Pure Uniform Intervention Scale (Flat, No Pile-Up)"
+        if p_al > 0:
+            p9_title = "9. Context |do(X_j)| Scale (Uniform + AL Rollout)"
+        elif p_cl > 0:
+            p9_title = "9. Context |do(X_j)| Scale (Uniform + Noisy Batches)"
+        else:
+            p9_title = "9. Pure Uniform Intervention Scale (Flat, No Pile-Up)"
     else:
         do_lbl = f"Gaussian + {p_wide*100:.0f}% Wide U (clipped at 6.5)\n(|do|<=1: {(do_abs<=1).mean()*100:.1f}%, |do|>=3: {(do_abs>=3).mean()*100:.1f}%)"
         p9_title = "9. Intervention Magnitude |do(X_j)| Distribution"

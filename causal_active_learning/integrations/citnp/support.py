@@ -24,8 +24,15 @@ from causal_active_learning.support_check import TrainingSupport
 
 def do_value_range(data_config) -> tuple[float, float]:
     """The do-value range the support check uses (module docstring)."""
-    if float(getattr(data_config, "p_wide_do", 0.0)) > 0:
+    p_wide = float(getattr(data_config, "p_wide_do", 0.0))
+    p_roll = float(getattr(data_config, "p_al_rollout", 0.0))
+    if p_wide > 0 or p_roll >= 1.0:
         w = float(data_config.wide_do_range[1])
+    elif p_roll > 0:
+        w = max(
+            float(data_config.wide_do_range[1]),
+            3.0 * float(data_config.do_scale_range[1]),
+        )
     else:
         w = 3.0 * float(data_config.do_scale_range[1])
     return -w, w
