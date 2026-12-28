@@ -56,6 +56,13 @@ def training_support_from_data_config(
     """The training support of a run with this data config and model."""
     trained = tuple(int(d) for d in data_config.num_variables)
     n_obs_min = int(getattr(data_config, "n_obs_min", 0))
+    max_regimes = min(int(data_config.k_max), max(trained)) + 1
+    if n_obs_min <= 0:
+        min_obs = 0
+    elif int(data_config.n_ctx_range[0]) < max_regimes + n_obs_min:
+        min_obs = n_obs_min
+    else:
+        min_obs = n_obs_min + 1
     return TrainingSupport(
         trained_num_variables=trained,
         maximum_num_variables=maximum_num_variables(model),
@@ -63,7 +70,7 @@ def training_support_from_data_config(
             int(data_config.n_ctx_range[0]),
             int(data_config.n_ctx_range[1]),
         ),
-        minimum_observational_rows=n_obs_min + 1 if n_obs_min > 0 else 0,
+        minimum_observational_rows=min_obs,
         maximum_interventional_regimes=min(int(data_config.k_max), max(trained)),
         rows_per_regime_range=(1, None),
         do_value_range=do_value_range(data_config),

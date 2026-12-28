@@ -1,0 +1,49 @@
+# Active-Learning Rollout v2 training prior for D=5 IW(alpha0=0.75)
+# MEC-filtered SCMs.
+#
+# Extends oracle_d5_iw_a075_sc_filter_broad.yaml (same diverse 5 ER + 3 SF + 1 FC
+# graph prior over degrees [5..9], same IW(0.75) + MEC-invariant scm_filter,
+# same wide_do_range=[4.0, 6.0], p_wide_do=1.0):
+#
+#   - Context length distribution (`n_ctx_range: [36, 360]`, `n_obs_min: 36`,
+#     `n_ctx_dist: lognormal`):
+#     * Fixed `n_ctx` per batch (zero padding with `same_nctx_per_batch=True`).
+#     * Mild discrete log-normal centred at log-midpoint (~114, sigma=0.60):
+#       ~15% small-start (<64), ~23% early AL (64-95), ~27% mid AL (96-140),
+#       ~26% late AL & 17-regime eval (141-230), ~10% long-horizon AL (231-360).
+#     * `n_ctx == n_obs_min == 36` cleanly produces 36 purely observational
+#       rows (K=0); `n_ctx in [37, 41]` caps K <= n_ctx - 36.
+#   - 50% AL-Rollout branch (`p_al_rollout: 0.5`):
+#     * Initial obs N0 ~ mild discrete log-normal on [36, n_ctx - 1] centred
+#       at 2.0 * n_obs_min (mode ~63-64, median ~63, ~54% <= 64, ~46% > 64),
+#       distributing rem = n_ctx - N0 cleanly across Early (~24%), Mid (~43%),
+#       Late (~24%), and Long (~9%) AL.
+#     * Actionable subset size M peaking at D-1=4 (42% M=4, 21% M=3, 21% M=5,
+#       11% M=2, 5% M=1); subset I sampled uniformly without replacement.
+#     * Per-step batch size R ~ mild discrete log-normal on [2, 10] (sigma=0.48,
+#       hi_weight=0.45): 60.5% on 3-5 [3:23.1%, 4:21.5%, 5:15.9%], 13.8% on 2,
+#       25.6% decaying smoothly over 6-10, truncating the final batch at n_ctx.
+#     * Episode node preference pi ~ Dir(alpha * 1_M) reusing
+#       `dirichlet_alpha_range: [1.5, 10.0]`, matching real AL stickiness
+#       (median ~30%, mean ~34%, spanning ABCI ~23% to BGe ~35%) without
+#       over-skewing node selection.
+#     * Clipped symmetric bimodal normal do-values (`al_rollout_do_bimodal:
+#       [0.85, 0.30]` -> +-0.85w +- 0.30w, clipped to [-w, w]): lean near 0
+#       and automatically creating exact +-w boundary atoms.
+#   - 50% Broad continuous static branch (`p_clustered_do: 0.0`, `p_k0: 0.28`):
+#     * Preserves ~14-15% Step-0 purely obs tasks, ~45% continuous i.i.d.
+#       Uniform[-w, w] rows, and broad balanced 6-bucket mix.
+#
+# Train with VAL_ORACLE=0 (exact oracle does not model scm_filter).
+extends: oracle_d5_iw_a075_sc_filter_broad.yaml
+n_ctx_range: [36, 360]
+n_ctx_dist: lognormal
+n_obs_min: 36
+dirichlet_alpha_range: [1.5, 10.0]
+p_k0: 0.28
+p_clustered_do: 0.0
+qry_type_probs: [0.10, 0.90, 0.0]
+p_al_rollout: 0.5
+al_rollout_batch_size: [2, 10]
+al_rollout_p_boundary: 0.0
+al_rollout_do_bimodal: [0.85, 0.30]

@@ -185,9 +185,11 @@ CONFIG_FIELD_DEFAULTS: dict[str, Any] = {
     "heldout_rows_per_regime": [10, 75],
     "p_clustered_do": 0.0,
     "clustered_do_batch_size": [2, 6],
+    "n_ctx_dist": "uniform",
     "p_al_rollout": 0.0,
     "al_rollout_batch_size": [3, 20],
     "al_rollout_p_boundary": 0.0,
+    "al_rollout_do_bimodal": None,
 }
 
 
@@ -210,6 +212,7 @@ AL_ROLLOUT_FIELDS = (
     "p_al_rollout",
     "al_rollout_batch_size",
     "al_rollout_p_boundary",
+    "al_rollout_do_bimodal",
 )
 
 
@@ -226,9 +229,13 @@ def config_mapping(cfg: "MixedRegimeConfig") -> dict:
     if not cfg.p_clustered_do:
         for name in CLUSTERED_DO_FIELDS:
             out.pop(name)
+    if cfg.n_ctx_dist == "uniform":
+        out.pop("n_ctx_dist")
     if not cfg.p_al_rollout:
         for name in AL_ROLLOUT_FIELDS:
             out.pop(name)
+    elif cfg.al_rollout_do_bimodal is None:
+        out.pop("al_rollout_do_bimodal")
     return out
 
 
@@ -395,19 +402,29 @@ class MixedRegimeConfig:
     # 0.0 (the default) makes no extra draw, preserving existing tasks verbatim.
     p_clustered_do: float = 0.0
     clustered_do_batch_size: tuple[int, int] = (2, 6)
-    # Random active-learning rollout design (`_al_rollout_design`): with
-    # probability `p_al_rollout` per task, sample an initial observational
-    # dataset of N0 ~ U{n_obs_lo, n_ctx - 1} rows (n_obs_lo = n_obs_min + 1
-    # when n_obs_min > 0 else 1), an actionable node subset I of size
-    # M ~ U{1, min(D, k_max)}, and an episode batch size R from a mild discrete
-    # log-normal on `al_rollout_batch_size`, then roll out uniform random
-    # interventions on I with exact R-row do-value repeats (always
-    # Uniform(-w, w) with w ~ U(wide_do_range), optionally boundary-biased with
-    # probability `al_rollout_p_boundary`), naturally truncating the last batch
-    # to fit `n_ctx`. 0.0 (the default) makes no extra draw.
+    # Distribution over `n_ctx_range`: "uniform" (default, unchanged),
+    # "log_uniform" (p(n) proportional to 1/n), or "lognormal" (mild discrete
+    # log-normal centred at the log-midpoint with sigma=0.60, favouring early
+    # and mid AL contexts while retaining short and long tails).
+    n_ctx_dist: str = "uniform"
+    # Active-learning rollout design (`_al_rollout_design`): with probability
+    # `p_al_rollout` per task, sample an initial observational dataset of
+    # N0 rows from a mild discrete log-normal centred at 2 * n_obs_lo
+    # (sigma=0.35, or LogUniform when n_obs_min == 0; n0 = n_ctx with K = 0
+    # when n_ctx <= n_obs_lo), an actionable node subset I of size M peaking at
+    # min(D, k_max) - 1, an episode batch size R from a mild discrete
+    # log-normal on `al_rollout_batch_size`, and a Dirichlet node-preference
+    # pi ~ Dir(alpha * 1_M) reusing `dirichlet_alpha_range`. Each rollout step
+    # picks i_t ~ Cat(pi) with exact R-row do-value repeats inside [-w, w]
+    # (w ~ U(wide_do_range)) drawn either from a clipped symmetric bimodal
+    # normal (`al_rollout_do_bimodal = (c_mu, c_sigma)` relative to w) or
+    # Uniform(-w, w) with optional `al_rollout_p_boundary`, naturally
+    # truncating the final batch to fit `n_ctx`. 0.0 (the default) makes no
+    # extra draw.
     p_al_rollout: float = 0.0
     al_rollout_batch_size: tuple[int, int] = (3, 20)
     al_rollout_p_boundary: float = 0.0
+    al_rollout_do_bimodal: tuple[float, float] | None = None
 
     def __post_init__(self):
         """Validate the config and normalise types after JSON/YAML loading."""
@@ -521,11 +538,31 @@ class MixedRegimeConfig:
                 raise ValueError(
                     "ER_CC needs >= 2 edges and D >= 3 (a common cause)"
                 )
-        # A task has at most R = min(k_max, D) + 1 regimes and reserves n_obs_min
-        # observational rows; requiring n_ctx_range[0] >= max R + n_obs_min keeps
-        # the n_ctx floor a no-op, so a fixed per-batch n_ctx gives equal sizes.
+        if self.n_ctx_dist not in ("uniform", "log_uniform", "lognormal"):
+            raise ValueError(
+                "n_ctx_dist must be 'uniform', 'log_uniform', or 'lognormal', "
+                f"got {self.n_ctx_dist!r}"
+            )
+        if len(self.n_ctx_range) != 2 or not (
+            1 <= int(self.n_ctx_range[0]) <= int(self.n_ctx_range[1])
+        ):
+            raise ValueError(
+                f"n_ctx_range must be (lo, hi) with 1 <= lo <= hi, got "
+                f"{self.n_ctx_range!r}"
+            )
+        # Validate AL-rollout fields before checking n_ctx_range[0], since
+        # p_al_rollout > 0 allows n_ctx_range[0] down to max(1, n_obs_min)
+        # (capping K <= n_ctx - n_obs_min so n_ctx == n_obs_min yields K = 0).
+        self._validate_al_rollout()
         max_regimes = min(self.k_max, max(self.num_variables)) + 1
-        if self.n_ctx_range[0] < max_regimes + self.n_obs_min:
+        if self.p_al_rollout > 0.0:
+            min_n_ctx = max(1, self.n_obs_min)
+            if self.n_ctx_range[0] < min_n_ctx:
+                raise ValueError(
+                    f"n_ctx_range[0]={self.n_ctx_range[0]} must be >= "
+                    f"max(1, n_obs_min) = {min_n_ctx}"
+                )
+        elif self.n_ctx_range[0] < max_regimes + self.n_obs_min:
             raise ValueError(
                 f"n_ctx_range[0]={self.n_ctx_range[0]} must be >= "
                 f"min(k_max, max(num_variables)) + 1 + n_obs_min = "
@@ -541,7 +578,6 @@ class MixedRegimeConfig:
             self._validate_grouped()
         self._validate_heldout_treatment()
         self._validate_clustered_do()
-        self._validate_al_rollout()
 
     def _validate_al_rollout(self) -> None:
         """Checks of the AL-rollout fields."""
@@ -550,6 +586,25 @@ class MixedRegimeConfig:
             int(v) for v in self.al_rollout_batch_size
         )
         self.al_rollout_p_boundary = float(self.al_rollout_p_boundary)
+        if self.al_rollout_do_bimodal is not None:
+            self.al_rollout_do_bimodal = tuple(  # type: ignore[assignment]
+                float(v) for v in self.al_rollout_do_bimodal
+            )
+            if len(self.al_rollout_do_bimodal) != 2:
+                raise ValueError(
+                    "al_rollout_do_bimodal must be (c_mu, c_sigma) or None"
+                )
+            c_mu, c_sig = self.al_rollout_do_bimodal
+            if not (c_mu >= 0.0 and c_sig > 0.0):
+                raise ValueError(
+                    "al_rollout_do_bimodal must have c_mu >= 0 and c_sigma > 0"
+                )
+            if self.al_rollout_p_boundary > 0.0:
+                raise ValueError(
+                    "al_rollout_do_bimodal cannot be combined with "
+                    "al_rollout_p_boundary > 0 (clipping already produces "
+                    "the +-w boundary atom)"
+                )
         if not 0.0 <= self.p_al_rollout <= 1.0:
             raise ValueError("p_al_rollout must be in [0, 1]")
         if len(self.al_rollout_batch_size) != 2:
@@ -575,6 +630,15 @@ class MixedRegimeConfig:
                 raise ValueError(
                     "p_al_rollout > 0 requires wide_do_range=(lo, hi) with "
                     "0 < lo <= hi"
+                )
+            if len(self.dirichlet_alpha_range) != 2 or not (
+                0.0
+                < float(self.dirichlet_alpha_range[0])
+                <= float(self.dirichlet_alpha_range[1])
+            ):
+                raise ValueError(
+                    "p_al_rollout > 0 requires dirichlet_alpha_range=(lo, hi) "
+                    "with 0 < lo <= hi"
                 )
 
     def _validate_clustered_do(self) -> None:
@@ -1140,9 +1204,27 @@ def sample_design(
     R = len(regime_targets)
     reserve = cfg.n_obs_min if has_obs else 0
     if n_ctx is None:
-        lo, hi = cfg.n_ctx_range
-        n_ctx = int(np.random.randint(lo, hi + 1))
-    n_ctx = max(int(n_ctx), R + reserve)
+        n_ctx = _sample_n_ctx(cfg)
+    n_ctx = int(n_ctx)
+    if has_obs and cfg.n_obs_min > 0 and n_ctx < R + cfg.n_obs_min:
+        # Reachable only when n_ctx_range[0] < max_regimes + n_obs_min (e.g.
+        # n_ctx_range[0] == n_obs_min): cap K <= n_ctx - n_obs_min and keep
+        # >= n_obs_min observational rows (so n_ctx == n_obs_min gives K = 0).
+        K_cap = max(0, n_ctx - cfg.n_obs_min)
+        if K > K_cap:
+            K = K_cap
+            targets = targets[:K]
+            regime_targets = [()] + [(int(j),) for j in targets]
+            R = len(regime_targets)
+        reserve = cfg.n_obs_min - 1
+    elif n_ctx < R:
+        K_cap = max(0, n_ctx - int(has_obs))
+        if K > K_cap:
+            K = K_cap
+            targets = targets[:K]
+            regime_targets = [()] * has_obs + [(int(j),) for j in targets]
+            R = len(regime_targets)
+    n_ctx = max(n_ctx, R + reserve)
     a_lo, a_hi = cfg.dirichlet_alpha_range
     alpha = float(np.exp(np.random.uniform(np.log(a_lo), np.log(a_hi))))
     p = np.random.dirichlet(alpha * np.ones(R))
@@ -1302,23 +1384,114 @@ def _heldout_treatment_design(
 
 
 def _sample_mild_lognormal_int(
-    lo: int, hi: int, sigma: float = 0.80
+    lo: int,
+    hi: int,
+    sigma: float = 0.80,
+    rng: np.random.Generator | None = None,
+    *,
+    hi_weight: float = 0.50,
 ) -> int:
     """Sample an integer in [lo, hi] from a mild discrete log-normal centred
-    at the log-midpoint mu = 0.5 * (log(lo) + log(hi))."""
+    at mu = (1 - hi_weight) * log(lo) + hi_weight * log(hi)."""
     if lo == hi:
         return int(lo)
     rs = np.arange(lo, hi + 1, dtype=np.float64)
-    mu = 0.5 * (math.log(lo) + math.log(hi))
+    mu = (1.0 - hi_weight) * math.log(lo) + hi_weight * math.log(hi)
     log_w = -0.5 * ((np.log(rs) - mu) / sigma) ** 2 - np.log(rs)
     w = np.exp(log_w - log_w.max())
-    return int(np.random.choice(rs.astype(int), p=w / w.sum()))
+    p = w / w.sum()
+    if rng is not None:
+        return int(rng.choice(rs.astype(int), p=p))
+    return int(np.random.choice(rs.astype(int), p=p))
 
 
-def _sample_al_step_do_value(w: float, p_boundary: float) -> float:
-    """Draw one rollout experiment's do-value in [-w, w]: flat Uniform(-w, w),
-    or with probability `p_boundary` at/near +-w (50% exact +-w, 50%
-    +-Uniform(0.8w, w))."""
+def _sample_centered_lognormal_int(
+    lo: int,
+    hi: int,
+    center: float,
+    sigma: float = 0.42,
+    rng: np.random.Generator | None = None,
+) -> int:
+    """Sample an integer in [lo, hi] from a discrete log-normal with location
+    mu = log(center) and spread `sigma`, truncated to [lo, hi]."""
+    if lo == hi:
+        return int(lo)
+    xs = np.arange(lo, hi + 1, dtype=np.float64)
+    mu = math.log(max(center, 1.0))
+    log_w = -0.5 * ((np.log(xs) - mu) / sigma) ** 2 - np.log(xs)
+    w = np.exp(log_w - log_w.max())
+    p = w / w.sum()
+    if rng is not None:
+        return int(rng.choice(xs.astype(int), p=p))
+    return int(np.random.choice(xs.astype(int), p=p))
+
+
+def _sample_log_uniform_int(
+    lo: int,
+    hi: int,
+    rng: np.random.Generator | None = None,
+) -> int:
+    """Sample an integer in [lo, hi] with probability proportional to 1 / n."""
+    if lo == hi:
+        return int(lo)
+    xs = np.arange(lo, hi + 1, dtype=np.float64)
+    p = 1.0 / xs
+    p /= p.sum()
+    if rng is not None:
+        return int(rng.choice(xs.astype(int), p=p))
+    return int(np.random.choice(xs.astype(int), p=p))
+
+
+def _sample_n_ctx(
+    cfg: MixedRegimeConfig,
+    rng: np.random.Generator | None = None,
+) -> int:
+    """Draw a total context length from `cfg.n_ctx_range` according to
+    `cfg.n_ctx_dist`. For 'uniform' this makes the exact same RNG call as
+    before `n_ctx_dist` existed."""
+    lo, hi = int(cfg.n_ctx_range[0]), int(cfg.n_ctx_range[1])
+    if cfg.n_ctx_dist == "uniform":
+        if rng is not None:
+            return int(rng.integers(lo, hi + 1))
+        return int(np.random.randint(lo, hi + 1))
+    if cfg.n_ctx_dist == "log_uniform":
+        return _sample_log_uniform_int(lo, hi, rng=rng)
+    if cfg.n_ctx_dist == "lognormal":
+        return _sample_mild_lognormal_int(
+            lo, hi, sigma=0.60, rng=rng, hi_weight=0.50
+        )
+    raise ValueError(f"Unknown n_ctx_dist: {cfg.n_ctx_dist!r}")
+
+
+def _sample_actionable_count(m_cap: int, decay: float = 0.5) -> int:
+    """Sample the number of actionable nodes M in {1, ..., m_cap} peaking at
+    m* = max(1, m_cap - 1) (favouring D - 1 and placing more mass on
+    {D - 2, D} than {1, 2})."""
+    if m_cap <= 1:
+        return 1
+    ms = np.arange(1, m_cap + 1, dtype=np.int64)
+    m_star = max(1, m_cap - 1)
+    w = np.array([decay ** abs(int(m) - m_star) for m in ms], dtype=np.float64)
+    return int(np.random.choice(ms, p=w / w.sum()))
+
+
+def _sample_al_step_do_value(
+    w: float,
+    p_boundary: float,
+    do_bimodal: tuple[float, float] | None = None,
+) -> float:
+    """Draw one rollout experiment's do-value in [-w, w].
+
+    When `do_bimodal = (c_mu, c_sigma)` is set, draws from a symmetric bimodal
+    normal centred at +-c_mu * w with std c_sigma * w, clipped to [-w, w]
+    (lean near 0 and automatically creating an exact +-w boundary atom).
+    Otherwise draws Uniform(-w, w) with optional `p_boundary` emphasis.
+    """
+    if do_bimodal is not None:
+        c_mu, c_sig = do_bimodal
+        sign = -1.0 if np.random.rand() < 0.5 else 1.0
+        raw = sign * (c_mu * w) + float(np.random.normal(0.0, c_sig * w))
+        return float(np.clip(raw, -w, w))
     if p_boundary > 0.0 and np.random.rand() < p_boundary:
         sign = -1.0 if np.random.rand() < 0.5 else 1.0
         if np.random.rand() < 0.5:
@@ -1333,50 +1506,72 @@ def _al_rollout_design(
     n_ctx: int | None,
     n_groups: int | None,
 ) -> Design:
-    """Random active-learning rollout design (exact fixed `n_ctx`, zero padding).
+    """Active-learning rollout design (exact fixed `n_ctx`, zero padding).
 
-    - n_ctx: given (same_nctx_per_batch=True) or drawn from `cfg.n_ctx_range`;
-    - do_dist: always Uniform(-w, w) with w ~ U(cfg.wide_do_range);
-    - initial observational rows N0 ~ U{n_obs_lo, n_ctx - 1} where
-      n_obs_lo = n_obs_min + 1 (if n_obs_min > 0 else 1), matching
-      `sample_design` and `TrainingSupport`;
-    - actionable node subset I of size M ~ U{1, min(D, k_max)};
+    - n_ctx: given (same_nctx_per_batch=True) or drawn via `_sample_n_ctx`;
+    - do_dist: Uniform(-w, w) support with w ~ U(cfg.wide_do_range);
+    - initial observational rows N0 ~ mild discrete log-normal on
+      [n_obs_lo, n_ctx - 1] centred at 2 * n_obs_lo (sigma=0.35; LogUniform
+      when n_obs_min == 0; or n0 = n_ctx, K = 0 when n_ctx <= n_obs_lo);
+    - actionable node subset I of size M peaking at min(D, k_max) - 1;
     - episode batch size R ~ mild discrete log-normal on `al_rollout_batch_size`;
-    - uniform random transitions i_t ~ Uniform(I) with exact R-row repeats of
-      v_t, naturally truncating the final batch to min(R, rem) so total context
+    - node preference pi ~ Dir(alpha * 1_M) reusing `cfg.dirichlet_alpha_range`,
+      spanning both flat exploration and skewed EIG-like exploitation;
+    - exact R-row do-value repeats per step (clipped bimodal normal when
+      `al_rollout_do_bimodal` is set, else Uniform + optional `p_boundary`),
+      naturally truncating the final batch to min(R, rem) so total context
       rows equal n_ctx exactly.
     """
     if n_ctx is None:
-        lo, hi = cfg.n_ctx_range
-        n_ctx = int(np.random.randint(lo, hi + 1))
+        n_ctx = _sample_n_ctx(cfg)
     n_ctx = int(n_ctx)
 
     w = float(np.random.uniform(*cfg.wide_do_range))
     do_dist = {"kind": "uniform", "width": w}
 
-    n_obs_lo = cfg.n_obs_min + 1 if cfg.n_obs_min > 0 else 1
+    max_regimes = min(cfg.k_max, max(cfg.num_variables)) + 1
+    if cfg.n_obs_min <= 0:
+        n_obs_lo = 1
+    elif cfg.n_ctx_range[0] < max_regimes + cfg.n_obs_min:
+        n_obs_lo = cfg.n_obs_min
+    else:
+        n_obs_lo = cfg.n_obs_min + 1
+
+    by_node: dict[int, list[np.ndarray]] = {}
+    alpha: float | None = None
     if n_ctx <= n_obs_lo:
         n0, rem = n_ctx, 0
     else:
-        n0 = int(np.random.randint(n_obs_lo, n_ctx))
+        if cfg.n_obs_min > 0:
+            n0 = _sample_centered_lognormal_int(
+                n_obs_lo, n_ctx - 1, center=2.0 * n_obs_lo, sigma=0.35
+            )
+        else:
+            n0 = _sample_log_uniform_int(n_obs_lo, n_ctx - 1)
         rem = n_ctx - n0
-
-    m_cap = max(1, min(D, cfg.k_max))
-    M = int(np.random.randint(1, m_cap + 1))
-    actionable = np.random.choice(D, size=M, replace=False).tolist()
-    R = _sample_mild_lognormal_int(
-        cfg.al_rollout_batch_size[0], cfg.al_rollout_batch_size[1], sigma=0.80
-    )
-
-    by_node: dict[int, list[np.ndarray]] = {}
-    while rem > 0:
-        r_t = min(R, rem)
-        node = int(actionable[int(np.random.randint(0, M))])
-        val = _sample_al_step_do_value(w, cfg.al_rollout_p_boundary)
-        by_node.setdefault(node, []).append(
-            np.full(r_t, val, dtype=np.float64)
+        m_cap = max(1, min(D, cfg.k_max))
+        M = _sample_actionable_count(m_cap)
+        actionable = np.random.choice(D, size=M, replace=False).tolist()
+        R = _sample_mild_lognormal_int(
+            cfg.al_rollout_batch_size[0],
+            cfg.al_rollout_batch_size[1],
+            sigma=0.48,
+            hi_weight=0.45,
         )
-        rem -= r_t
+        a_lo, a_hi = cfg.dirichlet_alpha_range
+        alpha = float(np.exp(np.random.uniform(math.log(a_lo), math.log(a_hi))))
+        pi = np.random.dirichlet(alpha * np.ones(M, dtype=np.float64))
+
+        while rem > 0:
+            r_t = min(R, rem)
+            node = int(actionable[int(np.random.choice(M, p=pi))])
+            val = _sample_al_step_do_value(
+                w, cfg.al_rollout_p_boundary, cfg.al_rollout_do_bimodal
+            )
+            by_node.setdefault(node, []).append(
+                np.full(r_t, val, dtype=np.float64)
+            )
+            rem -= r_t
 
     seen = sorted(by_node.keys())
     unseen = sorted(set(range(D)) - set(seen))
@@ -1398,7 +1593,7 @@ def _al_rollout_design(
             regime_targets,
             regime_sizes,
             do_dist,
-            None,
+            alpha,
             regime_row_do_values=regime_row_do_values,
         )
 
@@ -1420,7 +1615,7 @@ def _al_rollout_design(
         regime_sizes=regime_sizes,
         do_dist=do_dist,
         qry_targets=qry_targets,
-        alpha=None,
+        alpha=alpha,
         regime_row_do_values=regime_row_do_values,
     )
 
@@ -2242,9 +2437,10 @@ def draw_batch_shape(
     """Draw the shape of one batch (or shape group) from `rng`.
 
     The draw order is fixed: D from cfg.num_variables, then the context size
-    n_ctx ~ U{cfg.n_ctx_range}, then (grouped qry_mode only) the number of
-    question groups G from cfg.qry_groups. G is drawn last, so per-row batches
-    consume the same draws as before grouped mode existed.
+    n_ctx from cfg.n_ctx_range according to cfg.n_ctx_dist, then (grouped
+    qry_mode only) the number of question groups G from cfg.qry_groups. G is
+    drawn last, so per-row batches consume the same draws as before grouped
+    mode existed.
 
     `draw_num_variables=False` / `draw_context_size=False` skip that draw and
     leave the field None (the streaming dataset's same_variablenum_per_batch /
@@ -2264,8 +2460,7 @@ def draw_batch_shape(
     if draw_num_variables:
         num_variables = int(rng.choice(cfg.num_variables))
     if draw_context_size:
-        lo, hi = cfg.n_ctx_range
-        context_size = int(rng.integers(lo, hi + 1))
+        context_size = _sample_n_ctx(cfg, rng=rng)
     if cfg.qry_mode == "grouped":
         num_question_groups = int(rng.choice(cfg.qry_groups))
     if draw_num_regimes:

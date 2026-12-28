@@ -595,7 +595,14 @@ def main() -> None:
         tags = []
         if p_al > 0:
             pb = float(getattr(cfg, "al_rollout_p_boundary", 0.0))
-            tags.append(f"{p_al*100:.0f}% AL-rollout" + (f" (pb={pb:g})" if pb > 0 else ""))
+            bm = getattr(cfg, "al_rollout_do_bimodal", None)
+            if bm is not None:
+                sub = f" (bimodal={bm[0]:g}w,{bm[1]:g}w)"
+            elif pb > 0:
+                sub = f" (pb={pb:g})"
+            else:
+                sub = ""
+            tags.append(f"{p_al*100:.0f}% AL-rollout{sub}")
         if p_cl > 0:
             tags.append(f"{p_cl*100:.0f}% noisy-batch")
         cl_str = (", " + ", ".join(tags)) if tags else ""
