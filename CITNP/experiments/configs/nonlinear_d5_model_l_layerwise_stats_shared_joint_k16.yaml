@@ -1,0 +1,6 @@
+# Joint prediction head on the size-L layer-wise model with scale conditioning
+# and K = 16 mixture components (up from 8) for nonlinear, non-additive, and
+# non-Gaussian SCMs, where the head must represent both epistemic graph/mechanism
+# uncertainty and aleatoric skewed/heavy-tailed/multimodal residuals.
+extends: oracle_d5_model_l_layerwise_stats_shared_joint.yaml
+num_mixture_components: 16

@@ -74,8 +74,10 @@ PER_METHOD_STYLE = {
 }
 
 METHOD_COLORS = {
-    "ours": "#1f77b4",
-    "ours_ft": "#d62728",
+    "ours": "#6baed6",
+    "ours_ft": "#9467bd",
+    "ours_broad800": "#08519c",
+    "ours_rollout": "#d62728",
     "abci": "#ff7f0e",
     "bge": "#2ca02c",
 }
@@ -423,7 +425,7 @@ def plot_al(root: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     frames = []
     for key, _, _ in BENCHMARKS:
-        for method in ("ours", "ours_ft", "abci", "bge"):
+        for method in ("ours", "ours_ft", "ours_broad800", "ours_rollout", "abci", "bge"):
             p = root / key / method / "al_steps.csv"
             if not p.is_file():
                 print(f"WARNING: missing {p}, skipping ({key}, {method})")
@@ -476,8 +478,10 @@ def plot_al(root: Path) -> None:
     for mkey, mtitle, eig_lbl in (
         ("bge", "Exact BGe Oracle", "EIG"),
         ("abci", "ABCI-Linear-IW", "U_CR (EIG)"),
-        ("ours", "Base CITNP (Ours)", "EIG"),
-        ("ours_ft", "Fine-tuned CITNP (Ours)", "EIG"),
+        ("ours", "Base CITNP (Old Prior)", "EIG"),
+        ("ours_ft", "Fine-tuned CITNP", "EIG"),
+        ("ours_broad800", "Broad-800ep CITNP (New Prior)", "EIG"),
+        ("ours_rollout", "Rollout-1200ep CITNP (AL-Rollout Prior)", "EIG"),
     ):
         sub_m = summary[summary["method"] == mkey]
         if sub_m.empty:
@@ -544,21 +548,32 @@ def plot_al(root: Path) -> None:
             plt.close(fig)
             print(f"Saved {out_path}")
 
-    # 2. Combined 3-panel EIG comparison (Base CITNP, Fine-tuned CITNP, ABCI U_CR, BGe EIG + Obs baselines)
-    m_order = [m for m in ("ours", "ours_ft", "abci", "bge") if not summary[summary["method"] == m].empty]
+    # 2. Combined 3-panel EIG comparison (Old-Prior, Broad-800ep, Rollout-1200ep, ABCI U_CR, BGe EIG + Obs baselines)
+    has_modern_ours = any(
+        not summary[summary["method"] == m].empty for m in ("ours_broad800", "ours_rollout")
+    )
+    m_all = (
+        ("ours", "ours_broad800", "ours_rollout", "abci", "bge")
+        if has_modern_ours
+        else ("ours", "ours_ft", "abci", "bge")
+    )
+    m_order = [m for m in m_all if not summary[summary["method"] == m].empty]
     m_labels = {
-        "ours": ("Base CITNP EIG", "Base CITNP Obs"),
+        "ours": ("Old-Prior CITNP EIG", "Old-Prior CITNP Obs"),
         "ours_ft": ("Fine-tuned CITNP EIG", "Fine-tuned CITNP Obs"),
+        "ours_broad800": ("Broad-800ep CITNP EIG", "Broad-800ep CITNP Obs"),
+        "ours_rollout": ("Rollout-1200ep CITNP EIG", "Rollout-1200ep CITNP Obs"),
         "abci": ("ABCI-Linear-IW U_CR", "ABCI-Linear-IW Obs"),
         "bge": ("Exact BGe Oracle EIG", "Exact BGe Oracle Obs"),
     }
     for log_scale, suffix in ((False, ""), (True, "_log")):
-        fig = plt.figure(figsize=(16.0, 5.7), dpi=160)
+        fig = plt.figure(figsize=(16.2, 5.8), dpi=160)
         grid = fig.add_gridspec(2, 3, height_ratios=[4.2, 1.3], hspace=0.40, wspace=0.22)
         first_ax = None
         y_col = "geomean" if log_scale else "mean"
         lo_col = "gm_ci_low" if log_scale else "ci_low"
         hi_col = "gm_ci_high" if log_scale else "ci_high"
+        highlight_key = "ours_rollout" if "ours_rollout" in m_order else "ours_broad800"
         for idx, (key, title, _) in enumerate(BENCHMARKS):
             ax = fig.add_subplot(grid[0, idx])
             first_ax = first_ax or ax
@@ -568,7 +583,8 @@ def plot_al(root: Path) -> None:
                 if d.empty:
                     continue
                 c = METHOD_COLORS[mkey]
-                ax.plot(d["step"], d[y_col], color=c, ls="-", lw=2.1, label=m_labels[mkey][0])
+                lw = 2.4 if mkey == highlight_key else 2.0
+                ax.plot(d["step"], d[y_col], color=c, ls="-", lw=lw, label=m_labels[mkey][0])
                 ax.fill_between(d["step"], d[lo_col], d[hi_col], color=c, alpha=0.13, lw=0)
             for mkey in m_order:
                 d = psub[(psub["method"] == mkey) & (psub["design"] == "observational")].sort_values("step")
@@ -595,15 +611,27 @@ def plot_al(root: Path) -> None:
             labels,
             loc="upper center",
             ncol=len(m_order),
-            fontsize=8.8,
+            fontsize=8.2 if len(m_order) >= 5 else 8.8,
             frameon=True,
             bbox_to_anchor=(0.5, 1.03),
         )
-        title_str = (
-            "Stage 2: EIG Active Learning — Base vs. Fine-tuned CITNP vs. ABCI-Linear-IW vs. Exact BGe Oracle"
-            if "ours_ft" in m_order
-            else "Stage 2: EIG Active Learning Comparison — Ours vs. ABCI-Linear-IW vs. Exact BGe Oracle"
-        )
+        if "ours_rollout" in m_order and "ours_broad800" in m_order:
+            title_str = (
+                "Stage 2: EIG Active Learning — Rollout-1200ep vs. Broad-800ep vs. Old-Prior CITNP "
+                "vs. ABCI-Linear-IW vs. Exact BGe Oracle"
+            )
+        elif "ours_rollout" in m_order:
+            title_str = (
+                "Stage 2: EIG Active Learning — Rollout-1200ep vs. Old-Prior CITNP vs. ABCI-Linear-IW vs. Exact BGe Oracle"
+            )
+        elif "ours_broad800" in m_order:
+            title_str = (
+                "Stage 2: EIG Active Learning — Broad-800ep vs. Old-Prior CITNP vs. ABCI-Linear-IW vs. Exact BGe Oracle"
+            )
+        else:
+            title_str = (
+                "Stage 2: EIG Active Learning — Base vs. Fine-tuned CITNP vs. ABCI-Linear-IW vs. Exact BGe Oracle"
+            )
         fig.suptitle(title_str, fontsize=12.0, y=1.10)
         out_path = out_dir / f"stage2_al_eig_comparison{suffix}.png"
         fig.savefig(out_path, dpi=160, bbox_inches="tight")
@@ -614,8 +642,9 @@ def plot_al(root: Path) -> None:
     present_methods = [
         (mkey, mname)
         for mkey, mname in (
-            ("ours", "Base CITNP EIG"),
-            ("ours_ft", "Fine-tuned CITNP EIG"),
+            ("ours", "Old-Prior CITNP EIG"),
+            ("ours_broad800", "Broad-800ep CITNP EIG"),
+            ("ours_rollout", "Rollout-1200ep CITNP EIG"),
             ("abci", "ABCI-Linear-IW U_CR"),
             ("bge", "Exact BGe Oracle EIG"),
         )

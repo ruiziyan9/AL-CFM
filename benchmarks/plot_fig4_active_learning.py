@@ -76,7 +76,9 @@ PER_METHOD_STYLE = {
 }
 
 COMBINED_METHOD_COLOURS = {
-    "ours": "#1f77b4",
+    "ours": "#6baed6",
+    "ours_new": "#08519c",
+    "ours_rollout": "#d62728",
     "abci": "#ff7f0e",
     "bge": "#2ca02c",
 }
@@ -273,20 +275,26 @@ def plot_eig_comparison(
         lo_col = "gm_ci_low" if log_scale else "ci_low"
         hi_col = "gm_ci_high" if log_scale else "ci_high"
 
+        m_order = [
+            m for m in ("ours", "ours_new", "ours_rollout", "abci", "bge") if m in method_labels
+        ]
+        highlight_key = "ours_rollout" if "ours_rollout" in method_labels else "ours_new"
+
         # Solid lines + 95% CI bands for EIG
-        for mkey in ("ours", "abci", "bge"):
+        for mkey in m_order:
             d = psub[(psub["method"] == mkey) & (psub["design"] == "eig")].sort_values("step")
             if d.empty:
                 continue
             color = COMBINED_METHOD_COLOURS[mkey]
             eig_lbl, _ = method_labels[mkey]
-            ax.plot(d["step"], d[y_col], color=color, ls="-", lw=2.1, label=eig_lbl)
+            lw = 2.4 if mkey == highlight_key else 2.0
+            ax.plot(d["step"], d[y_col], color=color, ls="-", lw=lw, label=eig_lbl)
             ax.fill_between(
                 d["step"], d[lo_col], d[hi_col], color=color, alpha=0.14, lw=0
             )
 
         # Dashed lines for Observational design
-        for mkey in ("ours", "abci", "bge"):
+        for mkey in m_order:
             d = psub[
                 (psub["method"] == mkey) & (psub["design"] == "observational")
             ].sort_values("step")
@@ -323,13 +331,32 @@ def plot_eig_comparison(
         handles,
         labels,
         loc="lower center",
-        ncol=3,
-        fontsize=9.0,
+        ncol=len(method_labels),
+        fontsize=8.0 if len(method_labels) >= 5 else 8.8,
         frameon=True,
         bbox_to_anchor=(0.43, -0.09),
     )
+    if "ours_rollout" in method_labels and "ours_new" in method_labels:
+        title_str = (
+            "Figure 4 EIG Active Learning: Rollout-1200ep vs. Broad-800ep vs. Old-Prior CITNP "
+            "vs. ABCI-Linear-IW vs. Exact BGe Oracle"
+        )
+    elif "ours_rollout" in method_labels:
+        title_str = (
+            "Figure 4 EIG Active Learning: Rollout-1200ep vs. Old-Prior CITNP "
+            "vs. ABCI-Linear-IW vs. Exact BGe Oracle"
+        )
+    elif "ours_new" in method_labels:
+        title_str = (
+            "Figure 4 EIG Active Learning: Broad-800ep vs. Old-Prior CITNP "
+            "vs. ABCI-Linear-IW vs. Exact BGe Oracle"
+        )
+    else:
+        title_str = (
+            "EIG Active Learning Comparison: Ours vs. ABCI-Linear-IW vs. Exact BGe Oracle"
+        )
     fig.suptitle(
-        "EIG Active Learning Comparison: Ours vs. ABCI-Linear-IW vs. Exact BGe Oracle",
+        title_str,
         fontsize=12,
         y=1.01,
     )
@@ -374,11 +401,15 @@ def main() -> None:
     p = argparse.ArgumentParser(
         description="Plot Fig. 4 active learning curves for Ours, ABCI, and BGe Oracle."
     )
-    p.add_argument("--ours_dir", required=True, help="Directory with our fig4_{a,b}_steps.csv")
+    p.add_argument("--ours_dir", required=True, help="Directory with old-prior fig4_{a,b}_steps.csv")
+    p.add_argument("--ours_new_dir", default=None, help="Optional directory with broad800 fig4_{a,b}_steps.csv")
+    p.add_argument("--ours_rollout_dir", default=None, help="Optional directory with rollout-prior fig4_{a,b}_steps.csv")
     p.add_argument("--abci_dir", required=True, help="Directory with ABCI C_{a,b}_steps.csv")
     p.add_argument("--bge_dir", required=True, help="Directory with BGe fig4_{a,b}_steps.csv")
     p.add_argument("--out_dir", required=True, help="Output directory for figures and CSV")
-    p.add_argument("--ours_label", default="Ours (CITNP)")
+    p.add_argument("--ours_label", default="Old-Prior CITNP")
+    p.add_argument("--ours_new_label", default="Broad-800ep CITNP")
+    p.add_argument("--ours_rollout_label", default="Rollout-1200ep CITNP")
     p.add_argument("--abci_variant", default="C", help="ABCI variant prefix (default: C)")
     p.add_argument("--abci_label", default="ABCI-Linear-IW")
     p.add_argument("--bge_label", default="Exact BGe Oracle")
@@ -389,6 +420,8 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ours_dir, abci_dir, bge_dir = Path(args.ours_dir), Path(args.abci_dir), Path(args.bge_dir)
+    ours_new_dir = Path(args.ours_new_dir) if args.ours_new_dir else None
+    ours_rollout_dir = Path(args.ours_rollout_dir) if args.ours_rollout_dir else None
 
     spec_a = load_experiment(args.panel_a_cfg)
     spec_b = load_experiment(args.panel_b_cfg)
@@ -404,6 +437,24 @@ def main() -> None:
                 [f"fig4_{panel}_steps.csv", f"fig4_{full_name}_steps.csv", f"old_dag_{full_name}_steps.csv"],
             )
         )
+        if ours_new_dir is not None:
+            frames.append(
+                load_method_steps(
+                    ours_new_dir,
+                    panel,
+                    "ours_new",
+                    [f"fig4_{panel}_steps.csv", f"fig4_{full_name}_steps.csv"],
+                )
+            )
+        if ours_rollout_dir is not None:
+            frames.append(
+                load_method_steps(
+                    ours_rollout_dir,
+                    panel,
+                    "ours_rollout",
+                    [f"fig4_{panel}_steps.csv", f"fig4_{full_name}_steps.csv"],
+                )
+            )
         frames.append(
             load_method_steps(
                 abci_dir,
@@ -428,6 +479,19 @@ def main() -> None:
     table = build_summary_table(raw)
     table.to_csv(out_dir / "fig4_comparison_summary.csv", index=False)
     print(table.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+
+    comb_labels = {
+        "ours": (f"{args.ours_label} (EIG)", f"{args.ours_label} (Obs)"),
+        "abci": (f"{args.abci_label} (U_CR)", f"{args.abci_label} (Obs)"),
+        "bge": (f"{args.bge_label} (EIG)", f"{args.bge_label} (Obs)"),
+    }
+    if ours_new_dir is not None:
+        comb_labels["ours_new"] = (f"{args.ours_new_label} (EIG)", f"{args.ours_new_label} (Obs)")
+    if ours_rollout_dir is not None:
+        comb_labels["ours_rollout"] = (
+            f"{args.ours_rollout_label} (EIG)",
+            f"{args.ours_rollout_label} (Obs)",
+        )
 
     for log_scale, suffix in ((False, ""), (True, "_log")):
         plot_single_method(
@@ -457,13 +521,29 @@ def main() -> None:
             log_scale=log_scale,
             eig_label="EIG",
         )
+        if ours_new_dir is not None:
+            plot_single_method(
+                summary,
+                "ours_new",
+                args.ours_new_label,
+                graph_specs,
+                out_dir / f"fig4_ours_broad800{suffix}.png",
+                log_scale=log_scale,
+                eig_label="EIG",
+            )
+        if ours_rollout_dir is not None:
+            plot_single_method(
+                summary,
+                "ours_rollout",
+                args.ours_rollout_label,
+                graph_specs,
+                out_dir / f"fig4_ours_rollout{suffix}.png",
+                log_scale=log_scale,
+                eig_label="EIG",
+            )
         plot_eig_comparison(
             summary,
-            {
-                "ours": (f"{args.ours_label} (EIG)", f"{args.ours_label} (Obs)"),
-                "abci": (f"{args.abci_label} (U_CR)", f"{args.abci_label} (Obs)"),
-                "bge": (f"{args.bge_label} (EIG)", f"{args.bge_label} (Obs)"),
-            },
+            comb_labels,
             graph_specs,
             out_dir / f"fig4_eig_comparison{suffix}.png",
             log_scale=log_scale,

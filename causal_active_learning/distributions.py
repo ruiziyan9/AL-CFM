@@ -89,6 +89,61 @@ class UnivariateGaussianMixture:
         return mean, second - mean**2
 
 
+@dataclass
+class EvaluatedUnivariateDensity:
+    """Univariate continuous densities evaluated on a 1-D trapezoidal
+    quadrature grid (raw scale, float64), e.g., Rao-Blackwellized non-Gaussian
+    or nonlinear ground-truth interventional densities p(y | do(X_T = psi)).
+
+    Attributes:
+    -----------
+    - points: [..., G] quadrature abscissae.
+    - weights: [..., G] trapezoidal weights so sum(weights * exp(log_density)) == 1.
+    - log_density: [..., G] log p(points), float64.
+    """
+
+    points: torch.Tensor
+    weights: torch.Tensor
+    log_density: torch.Tensor
+
+    def to(self, device) -> "EvaluatedUnivariateDensity":
+        return EvaluatedUnivariateDensity(
+            self.points.to(device),
+            self.weights.to(device),
+            self.log_density.to(device),
+        )
+
+
+def kl_divergence_density_to_mixture(
+    p: EvaluatedUnivariateDensity,
+    q: UnivariateGaussianMixture,
+) -> torch.Tensor:
+    """Exact quadrature KL(p || q) from an evaluated density p [..., G] to a
+    univariate Gaussian mixture q [..., K].
+
+    Leading axes broadcast; runs on q's device in float64 using chunks bounded by
+    `_QUADRATURE_CHUNK_ENTRIES`.
+    """
+    device = q.mean.device
+    p = p.to(device)
+    lead = torch.broadcast_shapes(p.points.shape[:-1], q.mean.shape[:-1])
+    G = p.points.shape[-1]
+    K = q.mean.shape[-1]
+    pts_f = p.points.expand(*lead, G).reshape(-1, G).to(torch.float64)
+    wts_f = p.weights.expand(*lead, G).reshape(-1, G).to(torch.float64)
+    lp_f = p.log_density.expand(*lead, G).reshape(-1, G).to(torch.float64)
+    qf = _flatten(q, lead)
+    M = pts_f.shape[0]
+    chunk = max(1, _QUADRATURE_CHUNK_ENTRIES // (G * K))
+    out = []
+    for start in range(0, M, chunk):
+        sl = slice(start, start + chunk)
+        log_q = mixture_log_density(qf[sl], pts_f[sl])
+        log_p = lp_f[sl]
+        out.append((wts_f[sl] * log_p.exp() * (log_p - log_q)).sum(-1))
+    return torch.cat(out).reshape(lead)
+
+
 def mixture_log_density(
     mixture: UnivariateGaussianMixture, points: torch.Tensor
 ) -> torch.Tensor:

@@ -61,6 +61,7 @@ from CITNP.datasets.functions_generator import (
     NeuralGPLVMFunctionGenerator,
     NeuralNetFunctionGenerator,
     NeuralSimpleGPFunctionGenerator,
+    NonlinearSCMFunctionGenerator,
     ResNeuralFunctionGenerator,
     ResNeuralGPLVMFunctionGenerator,
     SimpleGPFunctionGenerator,
@@ -69,6 +70,10 @@ from CITNP.datasets.functions_generator import (
     UniformLinearFunctionGenerator,
 )
 from CITNP.datasets.motifs import MOTIF_CLASSES, motif_dags, validate_motif_probs
+from CITNP.datasets.nonlinear_scm_prior import (
+    NonlinearPriorConfig,
+    simulate_nonlinear_scm_task,
+)
 from CITNP.datasets.scm_filter import SCMFilter, draw_filtered
 from CITNP.datasets.linear_gaussian_prior import (
     LinearGaussianPrior,
@@ -92,6 +97,7 @@ REGISTRY: dict[str, type[Any]] = {
     "linearnonidentifiable": LinearNonIdentifiableFunctionGenerator,
     "neuralgplvm": NeuralGPLVMFunctionGenerator,
     "neuralsimplegp": NeuralSimpleGPFunctionGenerator,
+    "nonlinear_scm": NonlinearSCMFunctionGenerator,
     "resnet": ResNeuralFunctionGenerator,
     "resnetgplvm": ResNeuralGPLVMFunctionGenerator,
 }
@@ -115,6 +121,7 @@ CPU_ONLY_FAMILIES = {
     "linear_nig_legacy",
     "linear_nig",
     "linear_iw",
+    "nonlinear_scm",
     "uniformlinear",
     "sinusoid",
 }
@@ -180,6 +187,7 @@ def _seed_all(key: tuple[int, ...]) -> None:
 # one of these keys is read as having that value.
 CONFIG_FIELD_DEFAULTS: dict[str, Any] = {
     "scm_filter": None,
+    "nonlinear_prior": None,
     "heldout_treatment_prob": 0.0,
     "heldout_other_regimes": [2, 4],
     "heldout_rows_per_regime": [10, 75],
@@ -223,6 +231,8 @@ def config_mapping(cfg: "MixedRegimeConfig") -> dict:
     it can still read the file; `with_config_defaults` restores them on
     reading."""
     out = dataclasses.asdict(cfg)
+    if cfg.nonlinear_prior is None:
+        out.pop("nonlinear_prior")
     if not cfg.heldout_treatment_prob:
         for name in HELDOUT_TREATMENT_FIELDS:
             out.pop(name)
@@ -384,6 +394,10 @@ class MixedRegimeConfig:
     # linear_nig, normalise: false); keys of `scm_filter.SCMFilter`. None (the
     # default) draws the parameters once, exactly as before.
     scm_filter: dict[str, Any] | None = None
+    # Hyperparameters of the heterogeneous nonlinear / non-additive /
+    # non-Gaussian SCM family (`function_generator: nonlinear_scm`); keys of
+    # `nonlinear_scm_prior.NonlinearPriorConfig`. None for all other families.
+    nonlinear_prior: dict[str, Any] | None = None
     # Held-out-treatment tasks (grouped qry_mode only): with this probability
     # a task's context has an observational regime and K ~ U{heldout_other_
     # regimes} interventional regimes of U{heldout_rows_per_regime} rows each,
@@ -513,6 +527,24 @@ class MixedRegimeConfig:
                 )
             # Canonical form, so equal settings compare and hash equal.
             self.scm_filter = SCMFilter.from_mapping(self.scm_filter).to_mapping()
+        if self.function_generator == "nonlinear_scm":
+            if self.normalise:
+                raise ValueError(
+                    "nonlinear_scm needs normalise: false (mechanisms calibrate "
+                    "their marginal scale internally on n_ref observational rows)"
+                )
+            if self.n_ref < 64:
+                raise ValueError(
+                    f"nonlinear_scm needs n_ref >= 64 for reference calibration, "
+                    f"got {self.n_ref}"
+                )
+            self.nonlinear_prior = NonlinearPriorConfig.from_mapping(
+                self.nonlinear_prior
+            ).to_mapping()
+        elif self.nonlinear_prior is not None:
+            raise ValueError(
+                "nonlinear_prior is only supported for function_generator: nonlinear_scm"
+            )
         if self.p_k0 is not None:
             self.p_k0 = float(self.p_k0)
             if not 0.0 <= self.p_k0 < 1.0:
@@ -1930,48 +1962,54 @@ def _generate_once(
 
     # intervention_range_multiplier is unused here: do-values come from the
     # design's do_dist instead.
+    is_nonlinear_scm = cfg.function_generator == "nonlinear_scm"
     prior = (
         LinearGaussianPrior.from_config(cfg)
         if is_linear_gaussian(cfg.function_generator)
         else None
     )
-    if prior is not None and not is_legacy_key(cfg.function_generator):
-        # New families receive the prior at construction.
-        gen = REGISTRY[cfg.function_generator](
-            num_variables=D, intervention_range_multiplier=1, prior=prior
-        )
-    else:
-        gen = REGISTRY[cfg.function_generator](
-            num_variables=D, intervention_range_multiplier=1
-        )
-    fdict = gen.generate_functions(graph)
-    # Legacy keys only: patch eta / weight_mean onto the mechanisms (kept so the
-    # random stream and the goldens are unchanged).
-    if cfg.weight_scale != 1.0 and is_legacy_key(cfg.function_generator):
-        # LinearNonIdentifiable draws w ~ N(0, eta * var1) at its call; eta is
-        # read only there, so no random numbers change before that point.
-        for f in fdict.values():
-            f.eta = cfg.weight_scale
-    if cfg.weight_mean != 0.0 and is_legacy_key(cfg.function_generator):
-        # Signed-mean mixture prior: LinearNonIdentifiable adds sign * weight_mean
-        # (sign = +-1 per edge) to w at its call. The sign is drawn only when
-        # weight_mean != 0, so default configs keep the same random numbers.
-        for f in fdict.values():
-            f.weight_mean = cfg.weight_mean
-    if cfg.scm_filter is not None:
-        # Redraw (B, s2) for this graph until the SCM passes the MEC-invariant
-        # filter, then fix them on the mechanisms; rows are simulated only for
-        # the accepted draw. Off by default, so other configs keep their
-        # random stream.
-        drawn = draw_filtered(
-            graph, prior, SCMFilter.from_mapping(cfg.scm_filter)
-        )
-        for j, f in fdict.items():
-            pa = np.flatnonzero(graph[:, j])  # ascending, as X[:, pa] below
-            f.set_parameters(
-                drawn["s2"][j], drawn["B"][pa, j], drawn["sign"][pa, j]
+    fdict: dict[int, Any] = {}
+    if not is_nonlinear_scm:
+        if prior is not None and not is_legacy_key(cfg.function_generator):
+            # New families receive the prior at construction.
+            gen = REGISTRY[cfg.function_generator](
+                num_variables=D, intervention_range_multiplier=1, prior=prior
             )
-        meta["scm_filter"] = {"draws": drawn["draws"], "capped": drawn["capped"]}
+        else:
+            gen = REGISTRY[cfg.function_generator](
+                num_variables=D, intervention_range_multiplier=1
+            )
+        fdict = gen.generate_functions(graph)
+        # Legacy keys only: patch eta / weight_mean onto the mechanisms (kept so the
+        # random stream and the goldens are unchanged).
+        if cfg.weight_scale != 1.0 and is_legacy_key(cfg.function_generator):
+            # LinearNonIdentifiable draws w ~ N(0, eta * var1) at its call; eta is
+            # read only there, so no random numbers change before that point.
+            for f in fdict.values():
+                f.eta = cfg.weight_scale
+        if cfg.weight_mean != 0.0 and is_legacy_key(cfg.function_generator):
+            # Signed-mean mixture prior: LinearNonIdentifiable adds sign * weight_mean
+            # (sign = +-1 per edge) to w at its call. The sign is drawn only when
+            # weight_mean != 0, so default configs keep the same random numbers.
+            for f in fdict.values():
+                f.weight_mean = cfg.weight_mean
+        if cfg.scm_filter is not None:
+            # Redraw (B, s2) for this graph until the SCM passes the MEC-invariant
+            # filter, then fix them on the mechanisms; rows are simulated only for
+            # the accepted draw. Off by default, so other configs keep their
+            # random stream.
+            drawn = draw_filtered(
+                graph, prior, SCMFilter.from_mapping(cfg.scm_filter)
+            )
+            for j, f in fdict.items():
+                pa = np.flatnonzero(graph[:, j])  # ascending, as X[:, pa] below
+                f.set_parameters(
+                    drawn["s2"][j], drawn["B"][pa, j], drawn["sign"][pa, j]
+                )
+            meta["scm_filter"] = {
+                "draws": drawn["draws"],
+                "capped": drawn["capped"],
+            }
 
     # Row layout: [ref | ctx regime 0 | ... | ctx regime R-1 | qry]
     n_ref = cfg.n_ref
@@ -2050,31 +2088,58 @@ def _generate_once(
     # Per-node mechanism and standardisation constants, for diagnostics only
     # (returned through generate_task(..., return_debug=True)).
     mechanisms: dict[int, dict] = {}
-    for i in topo:
-        pa = np.where(graph[:, i])[0]
-        # ONE call on ALL rows (see module docstring). Rows where i is
-        # intervened also go through the mechanism; their outputs are
-        # discarded below (for GPs this marginalises those points out).
+    if is_nonlinear_scm:
+        nl_cfg = NonlinearPriorConfig.from_mapping(cfg.nonlinear_prior)
+        nl_rng = np.random.default_rng(
+            np.random.randint(0, (1 << 31) - 1, size=4, dtype=np.int64)
+        )
+        nl_scm, nl_summary = simulate_nonlinear_scm_task(
+            graph=graph,
+            topo=topo,
+            X=X,
+            int_mask=int_mask,
+            int_val=int_val,
+            n_ref=n_ref,
+            cfg=nl_cfg,
+            rng=nl_rng,
+        )
+        for i in range(D):
+            mechanisms[int(i)] = {
+                "parents": nl_scm.parents[i].tolist(),
+                "mechanism": nl_scm.mechanisms[i],
+                "loc": 0.0,
+                "scale": 1.0,
+            }
+        meta["_nonlinear_scm"] = nl_scm
+        meta["nonlinear"] = nl_summary
+    else:
+        for i in topo:
+            pa = np.where(graph[:, i])[0]
+            # ONE call on ALL rows (see module docstring). Rows where i is
+            # intervened also go through the mechanism; their outputs are
+            # discarded below (for GPs this marginalises those points out).
 
-        # evalutate the mechanism function for variable i
-        # using the parent values for all rows (reference, context, query)
-        out = np.asarray(fdict[i](X[:, pa]), dtype=np.float64).reshape(n_tot)
-        loc, scale = 0.0, 1.0
-        if cfg.normalise:
-            # Statistics from the hidden observational reference rows only, so
-            # the SCM does not depend on the design. Children then see
-            # standardised parents, as in the original generator.
-            ref = out[:n_ref]
-            loc, scale = float(ref.mean()), max(float(ref.std()), 1e-6)
-            out = _standardise(out, ref.mean(), ref.std())
-        mechanisms[int(i)] = {
-            "parents": pa.tolist(),
-            "mechanism": fdict[i],
-            "loc": loc,
-            "scale": scale,
-        }
-        # Intervened cells take their do-value, so descendants see it.
-        X[:, i] = np.where(int_mask[:, i], int_val[:, i], out)
+            # evalutate the mechanism function for variable i
+            # using the parent values for all rows (reference, context, query)
+            out = np.asarray(fdict[i](X[:, pa]), dtype=np.float64).reshape(
+                n_tot
+            )
+            loc, scale = 0.0, 1.0
+            if cfg.normalise:
+                # Statistics from the hidden observational reference rows only, so
+                # the SCM does not depend on the design. Children then see
+                # standardised parents, as in the original generator.
+                ref = out[:n_ref]
+                loc, scale = float(ref.mean()), max(float(ref.std()), 1e-6)
+                out = _standardise(out, ref.mean(), ref.std())
+            mechanisms[int(i)] = {
+                "parents": pa.tolist(),
+                "mechanism": fdict[i],
+                "loc": loc,
+                "scale": scale,
+            }
+            # Intervened cells take their do-value, so descendants see it.
+            X[:, i] = np.where(int_mask[:, i], int_val[:, i], out)
 
     meta["_mechanisms"] = mechanisms  # popped in generate_task
     meta.update(
@@ -2164,6 +2229,9 @@ def generate_task(
         "mechanism", "loc", "scale"}: the mechanism object after its single
         call and the reference standardisation (0, 1 when normalise=False).
         Combine with debug["perm"] to map to the task's permuted indices.
+        For `function_generator: nonlinear_scm`, debug["nonlinear_scm"] is
+        the reusable `NonlinearSCM` already permuted to the task's variable
+        indices (aligned with `task.graph`, `task.ctx_x`, `task.qry_x`).
 
     permute : bool
         Randomly permute the variables (default). False keeps the input
@@ -2231,6 +2299,7 @@ def generate_task(
         )
     X, int_mask, int_val, ctx_regime, g, des, topo, n_ref, n_ctx, meta = res
     mechanisms = meta.pop("_mechanisms")  # never stored in Task.meta
+    nl_scm = meta.pop("_nonlinear_scm", None)
     # Computed on the rows that are returned (reference rows are dropped).
     max_abs = float(np.abs(X[n_ref:]).max())
     D = des.num_variables
@@ -2243,6 +2312,18 @@ def generate_task(
     inv = np.argsort(perm)
     X, int_mask, int_val = X[:, perm], int_mask[:, perm], int_val[:, perm]
     g = g[perm][:, perm]
+    if "nonlinear" in meta:
+        nl_meta = dict(meta["nonlinear"])
+        for list_key in (
+            "families",
+            "modes",
+            "noises",
+            "r2",
+            "node_scales",
+            "node_redraws",
+        ):
+            nl_meta[list_key] = [nl_meta[list_key][int(p)] for p in perm]
+        meta["nonlinear"] = nl_meta
     regime_targets = [tuple(int(inv[j]) for j in t) for t in des.regime_targets]
     qry_targets = [tuple(int(inv[j]) for j in t) for t in des.qry_targets]
 
@@ -2311,6 +2392,8 @@ def generate_task(
         "n_tot": X.shape[0],
         "mechanisms": mechanisms,  # unpermuted node index -> mechanism record
     }
+    if nl_scm is not None:
+        debug["nonlinear_scm"] = nl_scm.permuted(perm)
     return task, debug
 
 

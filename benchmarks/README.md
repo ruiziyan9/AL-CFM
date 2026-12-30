@@ -22,6 +22,9 @@ End-to-end benchmark comparing a trained CITNP checkpoint against:
 | `benchmarks/eval_multi_regime.py` | **Step 1** (`citnp` env): generates nested multi-regime tasks (`K0..K{D-1}`, `doT`), evaluates CITNP, `LinGaussOracle`, Known-graph NIG, and Naive obs, and writes `step1_citnp_oracle.csv` + portable context files. |
 | `benchmarks/eval_abci.py` | **Step 2** (optional, `abci` env, Python 3.7+): evaluates ABCI-Linear-IW on the exact contexts saved by Step 1 and writes `step2_abci.csv`. |
 | `benchmarks/plot_benchmark.py` | **Step 3**: merges Step 1 (+ optional Step 2), prints summary tables, and generates `bench_kl_curves.png` and `bench_breakdown.png`. |
+| `benchmarks/nonlinear_scm_standalone.py` | Pure-NumPy, Python 3.7+ compatible evaluator for serialized `NonlinearSCM` JSON payloads (zero CITNP/PyTorch imports), used inside the `abci` conda env. |
+| `benchmarks/run_abci_nonlinear.py` | Paired `export` (`citnp`) $\to$ `run` (`abci` env, native `ABCIDiBSGP`) $\to$ `merge` (`citnp`) active learning benchmark on `nonlinear_scm` environments (exact Rao-Blackwellized non-Gaussian quadrature KL). |
+| `benchmarks/eval_native_abci_gp_envs.py` | Tier 1 reverse bridge: evaluates a trained CITNP checkpoint directly on exported native ABCI GP-ANM environments (`quadrature_grid`, `quadrature_weights`, `log_p_true`). |
 
 ## Quickstart
 

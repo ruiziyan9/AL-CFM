@@ -40,7 +40,9 @@ from causal_active_learning.acquisitions import (
 from causal_active_learning.config import ActiveLearningConfig
 from causal_active_learning.context import ExperimentalContext
 from causal_active_learning.distributions import (
+    EvaluatedUnivariateDensity,
     UnivariateGaussianMixture,
+    kl_divergence_density_to_mixture,
     kl_divergence_quadrature,
 )
 from causal_active_learning.information_gain import predict_query_in_chunks
@@ -101,11 +103,13 @@ class StrategyChoice:
 
 
 def query_kl(
-    truth: UnivariateGaussianMixture,
+    truth: UnivariateGaussianMixture | EvaluatedUnivariateDensity,
     model: UnivariateGaussianMixture,
     points: int,
 ) -> float:
     """psi-averaged KL(truth || model) by quadrature (ABCI's Query KLD)."""
+    if isinstance(truth, EvaluatedUnivariateDensity):
+        return float(kl_divergence_density_to_mixture(truth, model).mean())
     return float(kl_divergence_quadrature(truth, model, points).mean())
 
 
@@ -128,7 +132,7 @@ def choose_acquisition(
     generators: "ActiveLearningGenerators",
     *,
     query_before: UnivariateGaussianMixture,
-    truth: UnivariateGaussianMixture | None,
+    truth: UnivariateGaussianMixture | EvaluatedUnivariateDensity | None,
     training_value_range: tuple[float, float] | None = None,
     dense_value_diagnostic_points: int | None = None,
 ) -> StrategyChoice:
@@ -277,7 +281,7 @@ def expected_true_drop(
     context: ExperimentalContext,
     query: InterventionalQuery,
     acquisition: Acquisition,
-    truth: UnivariateGaussianMixture,
+    truth: UnivariateGaussianMixture | EvaluatedUnivariateDensity,
     kl_before: float,
     config: ActiveLearningConfig,
     generator,

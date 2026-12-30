@@ -6,6 +6,7 @@
     python -m CITNP.prior_diagnostics summary    --config CFG --out prior.png
     python -m CITNP.prior_diagnostics obs-vs-do  --config CFG --out obs_vs_do.pdf [--png] [--num_variables 3]
     python -m CITNP.prior_diagnostics resample-rate --data_config CFG --n_tasks 20000
+    python -m CITNP.prior_diagnostics nonlinear  --config CFG --num_tasks 2000 --out nonlinear_prior.png
 
 `python -m CITNP.prior_diagnostics <command> -h` lists each command's options.
 """
@@ -20,6 +21,7 @@ COMMANDS = {
     "summary": "CITNP.prior_diagnostics.summary",
     "obs-vs-do": "CITNP.prior_diagnostics.obs_vs_do",
     "resample-rate": "CITNP.prior_diagnostics.resample",
+    "nonlinear": "CITNP.prior_diagnostics.nonlinear",
 }
 
 

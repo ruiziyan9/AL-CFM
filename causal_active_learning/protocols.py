@@ -12,7 +12,10 @@ import torch
 
 from causal_active_learning.acquisitions import Acquisition
 from causal_active_learning.context import ExperimentalContext
-from causal_active_learning.distributions import UnivariateGaussianMixture
+from causal_active_learning.distributions import (
+    EvaluatedUnivariateDensity,
+    UnivariateGaussianMixture,
+)
 
 
 class CausalPredictiveModel(Protocol):
@@ -101,7 +104,7 @@ class ExperimentEnvironment(Protocol):
 
     def true_query_distribution(
         self, treatment: int, outcome: int, values: torch.Tensor
-    ) -> UnivariateGaussianMixture:
+    ) -> UnivariateGaussianMixture | EvaluatedUnivariateDensity:
         """The true p(X_outcome | do(X_treatment = psi)) at psi in values [Q]:
-        a mixture [Q, K]."""
+        either a Gaussian mixture [Q, K] or an evaluated quadrature density [Q, G]."""
         ...

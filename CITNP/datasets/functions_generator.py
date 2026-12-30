@@ -1329,3 +1329,37 @@ class ResNeuralGPLVMFunctionGenerator(DataGenerator):
             function_dict[i] = function
 
         return function_dict
+
+
+class NonlinearSCMFunctionGenerator(DataGenerator):
+    """Heterogeneous nonlinear, non-additive & non-Gaussian SCM family
+    (registry key `nonlinear_scm`).
+
+    Calibration and simulation are executed in topological order by
+    `CITNP.datasets.nonlinear_scm_prior.simulate_nonlinear_scm_task` inside
+    `mixed_regime_generator._generate_once` so each node freezes its
+    observational reference scale before generating interventional and query
+    rows.
+    """
+
+    def __init__(
+        self,
+        num_variables: int,
+        intervention_range_multiplier: float,
+        prior=None,
+    ):
+        from CITNP.datasets.nonlinear_scm_prior import NonlinearPriorConfig
+
+        super().__init__(num_variables, intervention_range_multiplier)
+        self.prior = (
+            NonlinearPriorConfig()
+            if prior is None
+            else (
+                prior
+                if isinstance(prior, NonlinearPriorConfig)
+                else NonlinearPriorConfig.from_mapping(prior)
+            )
+        )
+
+    def generate_functions(self, causal_graph: np.ndarray) -> dict:
+        return {}

@@ -13,12 +13,14 @@ same `--base_seed`.
 | `stats` | `population.py` | over many tasks: where training (treatment, outcome) pairs sit in the DAG (direct, downstream 2 / 3+, upstream, confounded, independent) by D, and effect sizes / do-vs-conditional gaps by relation; also writes CSVs |
 | `obs-vs-do` | `obs_vs_do.py` | **Main prior check** (linear-Gaussian, exact). One column per question class (reverse, confounded effect, pure confounding, unconfounded effect, unrelated): share of training questions, exact 90% bands of p(Y \| T=x) vs p(Y \| do(T=x)) for the question at the class's weighted-median W2 gap (`--example first`: the first question collected), with that gap printed and marked on the gap histogram, their W2 gap, the context's rows by role (obs, do(T), do(confounder), do(mediator), do(Y), do(other)), and the evidence (nats) the do(T) rows carry against the observational answer. Any D; `--num_variables 3` gives the three-variable view. Writes a CSV |
 | `summary` | `summary.py` | histograms of design statistics (D, K, regime sizes, do-values, …) |
+| `nonlinear` | `nonlinear.py` | `nonlinear_scm` prior audit: throughput, varsortability, mechanism & noise balance, per-task Dirichlet purity, nonlinearity index ($1 - R^2_{\text{OLS}}$), noise higher moments, extrapolation tails, and example Rao-Blackwellized interventional densities |
 
 ```bash
 python -m CITNP.prior_diagnostics examples   --config <cfg> --num_tasks 12 --out examples.pdf --png
 python -m CITNP.prior_diagnostics obs-vs-int --config <cfg> --num_tasks 4 --out obs_vs_int.pdf --png
 python -m CITNP.prior_diagnostics stats      --config <cfg> --num_tasks 2000 --n_probe_tasks 300 --out prior_stats.pdf
 python -m CITNP.prior_diagnostics summary    --config <cfg> --num_tasks 2000 --out prior.png
+python -m CITNP.prior_diagnostics nonlinear  --config <cfg> --num_tasks 2000 --out nonlinear_prior.png
 python -m CITNP.prior_diagnostics obs-vs-do  --config <cfg> --num_tasks 2000 --out obs_vs_do.pdf --png [--num_variables 3] [--example median|first]
 pytest testing/test_prior_diagnostics.py testing/test_prior_obs_vs_do.py
 ```

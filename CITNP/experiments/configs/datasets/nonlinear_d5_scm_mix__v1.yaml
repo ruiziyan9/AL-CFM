@@ -1,0 +1,10 @@
+# Pre-simulated dataset for `nonlinear_d5_scm_mix_al_rollout.yaml`
+# (see CITNP/datasets/dataset_config.py).
+dataset_name: nonlinear_d5_scm_mix__v1
+prior_config: CITNP/experiments/configs/nonlinear_d5_scm_mix_al_rollout.yaml
+tasks_per_chunk_file: 4096
+tasks_per_shape_group: 256
+splits:
+  train:      {num_tasks: 2048000, base_seed: 0}
+  validation: {num_tasks: 12800,   base_seed: 0}
+  test:       {num_tasks: 12800,   base_seed: 0}

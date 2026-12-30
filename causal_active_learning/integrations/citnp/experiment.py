@@ -49,6 +49,8 @@ from causal_active_learning.evaluation.records import (
 )
 from causal_active_learning.integrations.citnp.environment import (
     LinearSCMEnvironment,
+    NonlinearSCMEnvironment,
+    environment_from_prior_task,
 )
 from causal_active_learning.loop import (
     ActiveLearningGenerators,
@@ -271,7 +273,7 @@ class ActiveLearningTask:
     """One ground-truth SCM with its query (psi values fixed per task)."""
 
     task: int
-    environment: LinearSCMEnvironment
+    environment: LinearSCMEnvironment | NonlinearSCMEnvironment
     query: InterventionalQuery
     relation: str = ""
 
@@ -316,7 +318,7 @@ def build_tasks(
     for t in task_indices:
         if spec.task_source_kind == "fixed_graph":
             D = int(spec.num_variables)  # type: ignore[arg-type]
-            env = LinearSCMEnvironment.from_prior_task(
+            env = environment_from_prior_task(
                 data_config, t, seed, D, fixed_graph=spec.adjacency()
             )
             assert spec.treatment is not None and spec.outcome is not None
@@ -325,7 +327,7 @@ def build_tasks(
             choices = [int(d) for d in data_config.num_variables]
             rng = np.random.default_rng([seed, t, NUM_VARIABLES_STREAM])
             D = int(rng.choice(choices))
-            env = LinearSCMEnvironment.from_prior_task(data_config, t, seed, D)
+            env = environment_from_prior_task(data_config, t, seed, D)
             if spec.treatment is None or spec.outcome is None:
                 pair = np.random.default_rng([seed, D, t, QUERY_PAIR_STREAM])
                 T, Y = (int(v) for v in pair.choice(D, 2, replace=False))

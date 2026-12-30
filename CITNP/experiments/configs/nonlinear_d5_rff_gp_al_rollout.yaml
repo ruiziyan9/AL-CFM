@@ -1,0 +1,20 @@
+# Pure RFF-GP + Gaussian noise ablation of `nonlinear_d5_scm_mix_al_rollout.yaml`
+# (ABCI-matched smooth Gaussian ANM specialist). All graph, node, context,
+# do-value, and AL-rollout settings remain identical.
+extends: nonlinear_d5_scm_mix_al_rollout.yaml
+nonlinear_prior:
+  mechanism_weights:
+    rff_gp: 1.0
+  noise_weights:
+    gaussian: 1.0
+  dirichlet_s_range: [0.05, 3.0]
+  correlated_hp_s_range: [2.0, 100.0]
+  r2_range: [0.20, 0.92]
+  node_scale_range: [0.5, 2.5]
+  node_loc_zero_prob: 0.5
+  node_loc_std: 0.5
+  min_parent_sensitivity: 0.05
+  max_node_draws: 32
+  rff_num_features: 128
+  rff_lengthscale_range: [0.8, 4.5]
+  p_linear_skip: 0.35
